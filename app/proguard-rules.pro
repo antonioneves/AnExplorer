@@ -121,3 +121,6 @@
 
 # libarchive's native code calls back into these classes by name
 -keep class me.zhanghai.android.libarchive.** { *; }
+
+# Protobuf-lite (Quick Share) finds message fields by name through reflection
+-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite { <fields>; }
