@@ -243,6 +243,16 @@
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <!-- Bound by the system once allowed (from a computer): brings Quick Share back after a force stop -->
+        <service
+            android:name=".service.QuickShareKeepAlive"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
         <service
             android:name=".service.QuickShareSendService"
             android:exported="false"
