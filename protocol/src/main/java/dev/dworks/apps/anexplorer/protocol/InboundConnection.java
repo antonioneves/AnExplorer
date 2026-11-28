@@ -2,6 +2,7 @@ package dev.dworks.apps.anexplorer.protocol;
 
 import com.google.android.gms.nearby.sharing.Protocol;
 import com.google.location.nearby.connections.proto.OfflineWireFormatsProto;
+import com.google.location.nearby.connections.proto.OfflineWireFormatsProto.BandwidthUpgradeNegotiationFrame;
 import com.google.location.nearby.connections.proto.OfflineWireFormatsProto.ConnectionRequestFrame;
 import com.google.location.nearby.connections.proto.OfflineWireFormatsProto.OfflineFrame;
 import com.google.location.nearby.connections.proto.OfflineWireFormatsProto.OsInfo;
@@ -19,11 +20,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.security.SignatureException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -86,6 +90,46 @@ public final class InboundConnection {
         void onConnectionClosed(Throwable error);
     }
 
+    /**
+     * A faster medium the sender is asked to move to once the connection is accepted, following
+     * Nearby's bandwidth upgrade: we offer the path, the sender connects and introduces itself,
+     * then both sides drain the prior socket before writing on the new one.
+     */
+    public interface Upgrade {
+        /** Brings a Wi-Fi Direct group up and returns how to join it, or null to stay put. Blocks. */
+        WifiDirectPath prepare() throws Exception;
+
+        /** Waits for the sender's socket on the medium. Blocks. */
+        Socket accept() throws Exception;
+
+        /** The sender moved over; the prior socket is no longer read or written. */
+        void onUpgraded();
+
+        /** Tears the medium down; called once when the connection ends or the upgrade fails. */
+        void close();
+    }
+
+    /** A Wi-Fi Direct group we own, and the TCP port we listen on in it. */
+    public static final class WifiDirectPath {
+        final String ssid;
+        final String password;
+        final String gateway;
+        final int port;
+        final int frequency;
+        /** The group's IPv6 link-local address, which the phone can reach before its IPv4 routes exist. */
+        final byte[] ipV6Address;
+
+        public WifiDirectPath(String ssid, String password, String gateway, int port, int frequency,
+                byte[] ipV6Address) {
+            this.ssid = ssid;
+            this.password = password;
+            this.gateway = gateway;
+            this.port = port;
+            this.frequency = frequency;
+            this.ipV6Address = ipV6Address;
+        }
+    }
+
     private enum State {
         AWAIT_CONNECTION_REQUEST,
         AWAIT_UKEY2_CLIENT_INIT,
@@ -102,8 +146,8 @@ public final class InboundConnection {
     private static final int LAST_CHUNK = 0x1;
     private static final int MAX_BYTES_PAYLOAD = 1024 * 1024;
 
-    private final InputStream in;
-    private final OutputStream out;
+    private volatile InputStream in;
+    private OutputStream out;
     private final Listener listener;
     private final Object writeLock = new Object();
     private final SecureRandom random = new SecureRandom();
@@ -112,6 +156,17 @@ public final class InboundConnection {
     private Ukey2Handshake handshake;
     private D2DConnectionContext connectionContext;
     private boolean closedReported;
+
+    private Upgrade upgrade;
+    /** The prior socket's output, from our LAST_WRITE until our SAFE_TO_CLOSE on it. */
+    private OutputStream priorOut;
+    /** The new socket's input, read once the sender says the prior one is safe to close. */
+    private InputStream upgradedIn;
+    private boolean peerLastWrite;
+    /** The prior socket's output, kept for the plain DISCONNECTION that ends the upgrade. */
+    private OutputStream retiredOut;
+    /** Frames held back while the prior socket drains; encoded in order once it has. */
+    private List<byte[]> heldWrites;
 
     /** BYTES payloads being reassembled, by payload id. */
     private final Map<Long, ByteArrayOutputStream> bytesPayloads = new HashMap<>();
@@ -129,6 +184,11 @@ public final class InboundConnection {
      * Runs the full inbound protocol loop until the peer disconnects, a transfer
      * completes, or an unrecoverable error occurs.
      */
+    /** Offers {@code upgrade} to the sender once the connection is accepted. */
+    public void setUpgrade(Upgrade upgrade) {
+        this.upgrade = upgrade;
+    }
+
     public void run() {
         Throwable error = null;
         try {
@@ -150,6 +210,7 @@ public final class InboundConnection {
             }
         }
         state = State.CLOSED;
+        closeUpgrade();
         reportClosed(error);
     }
 
@@ -235,6 +296,11 @@ public final class InboundConnection {
                                                 .setType(OsInfo.OsType.ANDROID))))
                 .build();
         writeRaw(response.toByteArray());
+        if (upgrade != null) {
+            Thread thread = new Thread(this::runUpgrade, "QuickShareUpgrade");
+            thread.setDaemon(true);
+            thread.start();
+        }
 
         // Begin the paired-key handshake dance; we have no certificates to offer.
         state = State.SENT_PAIRED_ENCRYPTION;
@@ -266,9 +332,176 @@ public final class InboundConnection {
             case PAYLOAD_TRANSFER:
                 handlePayloadTransfer(frame.getV1().getPayloadTransfer());
                 break;
-            default:
-                // Bandwidth upgrades and the like are optional; stay on this socket.
+            case BANDWIDTH_UPGRADE_NEGOTIATION:
+                handleUpgradeFrame(frame.getV1().getBandwidthUpgradeNegotiation());
                 break;
+            default:
+                break;
+        }
+    }
+
+    /** Offers the faster path and moves the writes over once the sender has connected to it. */
+    private void runUpgrade() {
+        Socket socket = null;
+        try {
+            WifiDirectPath path = upgrade.prepare();
+            if (path == null || state == State.CLOSED) {
+                closeUpgrade();
+                return;
+            }
+            BandwidthUpgradeNegotiationFrame.UpgradePathInfo.WifiDirectCredentials.Builder credentials =
+                    BandwidthUpgradeNegotiationFrame.UpgradePathInfo.WifiDirectCredentials.newBuilder()
+                            .setSsid(path.ssid)
+                            .setPassword(path.password)
+                            .setPort(path.port)
+                            .setFrequency(path.frequency)
+                            .setGateway(path.gateway);
+            if (path.ipV6Address != null) {
+                credentials.setIpV6Address(com.google.protobuf.ByteString.copyFrom(path.ipV6Address));
+            }
+            sendOfflineFrame(upgradeFrame(BandwidthUpgradeNegotiationFrame.newBuilder()
+                    .setEventType(BandwidthUpgradeNegotiationFrame.EventType.UPGRADE_PATH_AVAILABLE)
+                    .setUpgradePathInfo(BandwidthUpgradeNegotiationFrame.UpgradePathInfo.newBuilder()
+                            .setMedium(BandwidthUpgradeNegotiationFrame.UpgradePathInfo.Medium.WIFI_DIRECT)
+                            .setWifiDirectCredentials(credentials.build())
+                            .setSupportsClientIntroductionAck(true))));
+            socket = upgrade.accept();
+            InputStream newIn = socket.getInputStream();
+            OutputStream newOut = socket.getOutputStream();
+            // The introduction and its ack travel unencrypted, before the socket is adopted.
+            byte[] raw = Framing.readFrame(newIn);
+            OfflineFrame intro = raw == null ? null : OfflineFrame.parseFrom(raw);
+            if (intro == null || intro.getV1().getBandwidthUpgradeNegotiation().getEventType()
+                    != BandwidthUpgradeNegotiationFrame.EventType.CLIENT_INTRODUCTION) {
+                throw new ProtocolViolation("Expected client introduction");
+            }
+            Framing.writeFrame(newOut, OfflineFrame.newBuilder()
+                    .setVersion(OfflineFrame.Version.V1)
+                    .setV1(upgradeFrame(BandwidthUpgradeNegotiationFrame.newBuilder()
+                            .setEventType(BandwidthUpgradeNegotiationFrame.EventType
+                                    .CLIENT_INTRODUCTION_ACK)))
+                    .build().toByteArray());
+            synchronized (writeLock) {
+                writeEncrypted(out, upgradeFrame(BandwidthUpgradeNegotiationFrame.newBuilder()
+                        .setEventType(BandwidthUpgradeNegotiationFrame.EventType
+                                .LAST_WRITE_TO_PRIOR_CHANNEL)));
+                priorOut = out;
+                retiredOut = out;
+                out = newOut;
+                heldWrites = new ArrayList<>();
+                upgradedIn = newIn;
+                if (peerLastWrite) {
+                    sendSafeToClose();
+                }
+            }
+        } catch (Exception e) {
+            if (socket != null && upgradedIn == null) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                }
+            }
+            // The sender can carry on over the prior socket.
+            if (upgradedIn == null) {
+                closeUpgrade();
+            }
+        }
+    }
+
+    private void handleUpgradeFrame(BandwidthUpgradeNegotiationFrame frame) throws Exception {
+        switch (frame.getEventType()) {
+            case LAST_WRITE_TO_PRIOR_CHANNEL:
+                synchronized (writeLock) {
+                    if (priorOut == null) {
+                        peerLastWrite = true;
+                    } else {
+                        sendSafeToClose();
+                    }
+                }
+                break;
+            case SAFE_TO_CLOSE_PRIOR_CHANNEL:
+                if (upgradedIn == null) {
+                    throw new ProtocolViolation("Safe to close before the upgrade");
+                }
+                retirePriorChannel();
+                break;
+            case UPGRADE_FAILURE:
+                if (upgradedIn == null) {
+                    closeUpgrade();
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * Ends the prior socket as Nearby does: after SAFE_TO_CLOSE the sender writes a plain
+     * DISCONNECTION on it and waits to read one frame back before it resumes on the new socket,
+     * so we answer with ours. We then read the sender's own DISCONNECTION before closing, so
+     * neither side cuts the other off mid-frame.
+     */
+    private void retirePriorChannel() {
+        InputStream priorIn = in;
+        in = upgradedIn;
+        synchronized (writeLock) {
+            try {
+                if (retiredOut != null) {
+                    Framing.writeFrame(retiredOut, OfflineFrame.newBuilder()
+                            .setVersion(OfflineFrame.Version.V1)
+                            .setV1(V1Frame.newBuilder()
+                                    .setType(V1Frame.FrameType.DISCONNECTION)
+                                    .setDisconnection(OfflineWireFormatsProto.DisconnectionFrame.newBuilder()))
+                            .build().toByteArray());
+                }
+            } catch (IOException ignored) {
+                // The sender's read fails instead, which also lets it go on.
+            }
+            retiredOut = null;
+        }
+        Thread drain = new Thread(() -> {
+            try {
+                Framing.readFrame(priorIn);
+            } catch (IOException ignored) {
+            }
+            if (upgrade != null) {
+                upgrade.onUpgraded();
+            }
+        }, "QuickShareRetire");
+        drain.setDaemon(true);
+        drain.start();
+    }
+
+    /**
+     * Tells the sender the prior socket is drained, then releases the frames held back meanwhile:
+     * the D2D sequence numbers are shared by both sockets, so nothing may be encoded for the new
+     * one before this last frame on the prior one.
+     */
+    private void sendSafeToClose() throws Exception {
+        writeEncrypted(priorOut, upgradeFrame(BandwidthUpgradeNegotiationFrame.newBuilder()
+                .setEventType(BandwidthUpgradeNegotiationFrame.EventType.SAFE_TO_CLOSE_PRIOR_CHANNEL)));
+        priorOut = null;
+        List<byte[]> held = heldWrites;
+        heldWrites = null;
+        for (byte[] frame : held) {
+            Framing.writeFrame(out, connectionContext.encodeMessageToPeer(frame));
+        }
+    }
+
+    private static V1Frame.Builder upgradeFrame(BandwidthUpgradeNegotiationFrame.Builder frame) {
+        return V1Frame.newBuilder()
+                .setType(V1Frame.FrameType.BANDWIDTH_UPGRADE_NEGOTIATION)
+                .setBandwidthUpgradeNegotiation(frame);
+    }
+
+    private void closeUpgrade() {
+        Upgrade current;
+        synchronized (this) {
+            current = upgrade;
+            upgrade = null;
+        }
+        if (current != null) {
+            current.close();
         }
     }
 
@@ -485,9 +718,22 @@ public final class InboundConnection {
                 .build()
                 .toByteArray();
         synchronized (writeLock) {
+            if (heldWrites != null) {
+                heldWrites.add(frame);
+                return;
+            }
             // Encoding advances the D2D sequence number, so it must stay in send order.
             Framing.writeFrame(out, connectionContext.encodeMessageToPeer(frame));
         }
+    }
+
+    private void writeEncrypted(OutputStream target, V1Frame.Builder v1) throws Exception {
+        byte[] frame = OfflineFrame.newBuilder()
+                .setVersion(OfflineFrame.Version.V1)
+                .setV1(v1)
+                .build()
+                .toByteArray();
+        Framing.writeFrame(target, connectionContext.encodeMessageToPeer(frame));
     }
 
     private void writeRaw(byte[] frame) throws IOException {
