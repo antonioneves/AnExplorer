@@ -248,7 +248,7 @@ public class QuickShareReceiver {
                 return candidate;
             }
         }
-        return file;
+        return new File(dir, base + " (" + System.currentTimeMillis() + ")" + ext);
     }
 
     private void onSessionFinished(TransferSession session) {
@@ -280,7 +280,9 @@ public class QuickShareReceiver {
         private final Map<Long, Protocol.TextMetadata> pendingTexts = new HashMap<>();
         /** File payloads as they arrive; their content is ready once the transfer succeeds */
         private final Map<Long, Payload> filePayloads = new HashMap<>();
+        /** Where each file is wanted; its final name is only picked once Nearby's copy exists */
         private final Map<Long, File> destinations = new HashMap<>();
+        private final Map<Long, File> writtenFiles = new HashMap<>();
         private final Map<Long, Uri> uris = new HashMap<>();
         /** MediaStore entries not yet complete; deleted if the transfer fails. */
         private final List<Uri> pendingUris = new ArrayList<>();
@@ -531,7 +533,7 @@ public class QuickShareReceiver {
                 } else {
                     File dir = destination.getFolder();
                     dir.mkdirs();
-                    destinations.put(payloadId, makeUniqueFile(dir, name));
+                    destinations.put(payloadId, new File(dir, name));
                 }
             }
         }
@@ -609,15 +611,28 @@ public class QuickShareReceiver {
             if (uri != null) {
                 return context.getContentResolver().openOutputStream(uri);
             }
-            File dest = destinations.get(payloadId);
-            return dest == null ? null : new FileOutputStream(dest);
+            File wanted = destinations.get(payloadId);
+            if (wanted == null) {
+                return null;
+            }
+            // Nearby saves into Download under the sender's name, so with Download as the folder
+            // the wanted file can be Nearby's own copy: writing to it would empty the source
+            File dest = makeUniqueFile(wanted.getParentFile(), wanted.getName());
+            writtenFiles.put(payloadId, dest);
+            return new FileOutputStream(dest);
         }
 
         private void finalizeFile(long payloadId) {
             Uri uri = uris.get(payloadId);
             if (uri == null) {
                 // Written directly, so media apps learn of it from the scanner
-                File dest = destinations.get(payloadId);
+                File dest = writtenFiles.get(payloadId);
+                File wanted = destinations.get(payloadId);
+                // Nearby's copy is gone now, so the file can take the name it was sent with
+                if (dest != null && wanted != null && !dest.equals(wanted) && !wanted.exists()
+                        && dest.renameTo(wanted)) {
+                    dest = wanted;
+                }
                 if (dest != null) {
                     MediaScannerConnection.scanFile(context, new String[]{dest.getAbsolutePath()}, null, null);
                 }
