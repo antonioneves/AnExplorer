@@ -2,9 +2,11 @@ package dev.dworks.apps.anexplorer.quickshare;
 
 import android.content.ContentValues;
 import android.content.Context;
+import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
@@ -155,11 +157,14 @@ public class QuickShareReceiver {
         byte[] endpointInfo = EndpointInfo.serialize(QuickShare.getDeviceName(context),
                 EndpointInfo.DeviceType.LAPTOP);
         // Many TV Wi-Fi chips can't host Wi-Fi Direct and stay on the router at once, so a
-        // disruptive upgrade takes the TV off the network for the whole transfer
+        // disruptive upgrade takes the TV off the network for the whole transfer. The TV then
+        // rejoins the router by itself and the transfer dies. The connection type alone leaves
+        // the older disruptive flag on, which Play services still goes by.
         connectionsClient.startAdvertising(endpointInfo, QuickShare.SERVICE_ID, lifecycleCallback,
                         new AdvertisingOptions.Builder()
                                 .setStrategy(Strategy.P2P_POINT_TO_POINT)
                                 .setConnectionType(ConnectionType.NON_DISRUPTIVE)
+                                .setDisruptiveUpgrade(false)
                                 .build())
                 .addOnSuccessListener(unused -> listener.onVisible())
                 .addOnFailureListener(e -> {
@@ -288,6 +293,8 @@ public class QuickShareReceiver {
         private final Map<Long, Protocol.TextMetadata> pendingTexts = new HashMap<>();
         /** File payloads as they arrive; their content is ready once the transfer succeeds */
         private final Map<Long, Payload> filePayloads = new HashMap<>();
+        /** Files whose every byte has arrived, though they may still be being saved */
+        private final Set<Long> arrivedFiles = new HashSet<>();
         /** Where each file is wanted; its final name is only picked once Nearby's copy exists */
         private final Map<Long, File> destinations = new HashMap<>();
         private final Map<Long, File> writtenFiles = new HashMap<>();
@@ -337,6 +344,7 @@ public class QuickShareReceiver {
                 }
                 if (status == PayloadTransferUpdate.Status.SUCCESS) {
                     Payload payload = filePayloads.remove(payloadId);
+                    arrivedFiles.add(payloadId);
                     if (payload != null) {
                         fileExecutor.execute(() -> {
                             boolean saved = saveFile(payloadId, payload);
@@ -521,6 +529,11 @@ public class QuickShareReceiver {
                 return;
             }
             Log.i(TAG, deviceName + " disconnected in state " + state);
+            // Senders hang up once the last byte is out, which can be while a large file is
+            // still being saved: the transfer is complete, and finishes when the saving does
+            if (state == State.RECEIVING && arrivedFiles.containsAll(pendingFiles) && pendingTexts.isEmpty()) {
+                return;
+            }
             boolean wasReceiving = state == State.RECEIVING || state == State.AWAIT_CONSENT;
             state = State.DONE;
             discardPartialPayloads();
@@ -639,6 +652,13 @@ public class QuickShareReceiver {
             }
             Uri sourceUri = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? file.asUri() : null;
             File sourceFile = sourceUri == null ? file.asJavaFile() : null;
+            File nearbyFile = file.asJavaFile() != null ? file.asJavaFile()
+                    : sourceUri != null ? pathOf(sourceUri) : null;
+            Log.i(TAG, "Saving " + sourceUri + " at " + nearbyFile + " (file " + file.asJavaFile() + ")");
+            if (moveFile(payloadId, nearbyFile)) {
+                finalizeFile(payloadId);
+                return true;
+            }
             try (InputStream in = sourceUri != null
                     ? context.getContentResolver().openInputStream(sourceUri)
                     : sourceFile != null ? new FileInputStream(sourceFile)
@@ -668,6 +688,47 @@ public class QuickShareReceiver {
             }
             finalizeFile(payloadId);
             return true;
+        }
+
+        /**
+         * Renames Nearby's copy into place, which takes no time where copying a film takes over
+         * a minute. Only for files written directly, on the same drive as Nearby's copy.
+         */
+        private boolean moveFile(long payloadId, File source) {
+            File wanted = destinations.get(payloadId);
+            if (source == null || wanted == null || uris.get(payloadId) != null || !source.isFile()) {
+                return false;
+            }
+            // Nearby saves into Download under the sender's name, so it may be in place already
+            File dest = source.equals(wanted) ? wanted : makeUniqueFile(wanted.getParentFile(), wanted.getName());
+            if (!dest.equals(source) && !source.renameTo(dest)) {
+                Log.w(TAG, "Couldn't move " + source + " to " + dest);
+                return false;
+            }
+            writtenFiles.put(payloadId, dest);
+            return true;
+        }
+
+        /** Where a MediaStore entry's file is, readable with all-files access */
+        private File pathOf(Uri uri) {
+            // Nearby's entry is still pending while it is being written, and pending entries
+            // are left out of queries unless asked for
+            Bundle args = new Bundle();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                args.putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE);
+            }
+            try (Cursor cursor = context.getContentResolver().query(uri,
+                    new String[]{MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.IS_PENDING}, args, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    Log.i(TAG, uri + " is " + cursor.getString(0) + " pending " + cursor.getInt(1));
+                }
+                if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+                    return new File(cursor.getString(0));
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Couldn't find where " + uri + " is", e);
+            }
+            return null;
         }
 
         private OutputStream openWriter(long payloadId) throws IOException {
