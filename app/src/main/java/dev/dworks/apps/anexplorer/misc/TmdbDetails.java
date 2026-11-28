@@ -41,7 +41,7 @@ public final class TmdbDetails {
     private static final String FOLDER = "tmdb";
     private static final String JSON = ".json";
     private static final String MISS = ".info-miss";
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
 
     private TmdbDetails() {
     }
@@ -384,7 +384,7 @@ public final class TmdbDetails {
                 continue;
             }
             final String name = string(result, "tv".equals(type) ? "name" : "title");
-            if (TextUtils.isEmpty(name)) {
+            if (TextUtils.isEmpty(name) || !TmdbPosters.matches(result, "tv".equals(type), title, year)) {
                 continue;
             }
             final String lower = name.toLowerCase(Locale.ROOT);

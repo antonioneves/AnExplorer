@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.text.Normalizer;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -36,6 +37,9 @@ public final class TmdbPosters {
     private static final String FOLDER = "tmdb";
     private static final String MISS = ".miss";
     private static final String URL_EXT = ".url";
+    private static final String CACHE_VERSION = ".posters-v3";
+    /** Votes a film needs to be trusted from a bare name with no year, like Up.mp4 */
+    private static final int MIN_VOTES_WITHOUT_YEAR = 100;
 
     private static final Pattern YEAR = Pattern.compile("[ ._\\-\\[(]+((?:19|20)\\d{2})(?![0-9])");
     private static final Pattern TAGS = Pattern.compile(
@@ -44,7 +48,34 @@ public final class TmdbPosters {
                     + "extended|unrated|multi|dual)(?![0-9a-z]).*$",
             Pattern.CASE_INSENSITIVE);
 
+    private static boolean sCacheChecked;
+
     private TmdbPosters() {
+    }
+
+    /**
+     * The poster cache. Posters fetched before results had to match the title are dropped once,
+     * as some were of whatever film TMDB's loose search put first.
+     */
+    private static synchronized File folder(Context context) {
+        final File folder = new File(context.getCacheDir(), FOLDER);
+        if (!sCacheChecked) {
+            sCacheChecked = true;
+            final File marker = new File(folder, CACHE_VERSION);
+            if (!marker.isFile()) {
+                final File[] old = folder.listFiles((dir, name) -> name.endsWith(".jpg") || name.endsWith(URL_EXT));
+                for (int i = 0; old != null && i < old.length; i++) {
+                    old[i].delete();
+                }
+                try {
+                    if (folder.isDirectory() || folder.mkdirs()) {
+                        marker.createNewFile();
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return folder;
     }
 
     public static boolean isEnabled() {
@@ -117,7 +148,7 @@ public final class TmdbPosters {
         if (q == null) {
             return UNRECOGNIZED;
         }
-        final File folder = new File(context.getCacheDir(), FOLDER);
+        final File folder = folder(context);
         if (new File(folder, q.key + ".jpg").isFile()) {
             return RECOGNIZED;
         }
@@ -136,7 +167,7 @@ public final class TmdbPosters {
         if (q == null) {
             return null;
         }
-        final File folder = new File(context.getCacheDir(), FOLDER);
+        final File folder = folder(context);
         final File file = new File(folder, q.key + ".jpg");
         final File miss = new File(folder, q.key + MISS);
         if (file.isFile()) {
@@ -175,7 +206,7 @@ public final class TmdbPosters {
         if (q == null) {
             return null;
         }
-        final File folder = new File(context.getCacheDir(), FOLDER);
+        final File folder = folder(context);
         final File sidecar = new File(folder, q.key + URL_EXT);
         try {
             if (!sidecar.isFile()) {
@@ -209,12 +240,34 @@ public final class TmdbPosters {
         final JSONObject answer = TmdbApi.get("/search/" + (show ? "tv" : "movie"), params);
         final JSONArray results = answer == null ? null : answer.optJSONArray("results");
         for (int i = 0; results != null && i < results.length(); i++) {
-            final String poster = results.getJSONObject(i).optString("poster_path", "");
-            if (poster.startsWith("/")) {
+            final JSONObject result = results.getJSONObject(i);
+            final String poster = result.optString("poster_path", "");
+            if (poster.startsWith("/") && matches(result, show, title, year)) {
                 return poster;
             }
         }
         return null;
+    }
+
+    /**
+     * Whether a search result is the title the file name gives. TMDB's search answers almost any
+     * query, so without this a recording named r2.mp4 gets the poster of R2-D2. A bare name with
+     * no year, like r12.mp4 or Holiday.mp4, often is also the exact title of some little-known
+     * film, so then only a well-known one counts.
+     */
+    static boolean matches(JSONObject result, boolean show, String title, String year) {
+        final String wanted = normalize(title);
+        final boolean sameTitle = !wanted.isEmpty()
+                && (wanted.equals(normalize(result.optString(show ? "name" : "title")))
+                || wanted.equals(normalize(result.optString(show ? "original_name" : "original_title"))));
+        return sameTitle && (show || year != null || result.optInt("vote_count") >= MIN_VOTES_WITHOUT_YEAR);
+    }
+
+    /** Lord.of.the.Rings and The Lord of the Rings: compared without case, accents, punctuation or a leading The */
+    private static String normalize(String title) {
+        final String lower = Normalizer.normalize(title.toLowerCase(Locale.ROOT), Normalizer.Form.NFD)
+                .replaceAll("\\p{M}+", "").replace("&", " and ").trim();
+        return lower.replaceFirst("^the\\s+", "").replaceAll("[^\\p{L}\\p{N}]+", "");
     }
 
     private static byte[] download(String url) throws IOException {
