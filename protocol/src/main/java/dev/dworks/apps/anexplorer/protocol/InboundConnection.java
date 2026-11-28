@@ -155,6 +155,8 @@ public final class InboundConnection {
     private volatile State state = State.AWAIT_CONNECTION_REQUEST;
     private Ukey2Handshake handshake;
     private D2DConnectionContext connectionContext;
+    /** The handshake's verification string, from which both sides show the same PIN. */
+    private volatile byte[] authToken;
     private boolean closedReported;
 
     private Upgrade upgrade;
@@ -180,15 +182,24 @@ public final class InboundConnection {
         this.listener = listener;
     }
 
-    /**
-     * Runs the full inbound protocol loop until the peer disconnects, a transfer
-     * completes, or an unrecoverable error occurs.
-     */
     /** Offers {@code upgrade} to the sender once the connection is accepted. */
     public void setUpgrade(Upgrade upgrade) {
         this.upgrade = upgrade;
     }
 
+    /**
+     * The connection's authentication token, as Nearby Connections reports it, once the
+     * handshake is done; null before.
+     */
+    public byte[] getAuthToken() {
+        byte[] token = authToken;
+        return token == null ? null : token.clone();
+    }
+
+    /**
+     * Runs the full inbound protocol loop until the peer disconnects, a transfer
+     * completes, or an unrecoverable error occurs.
+     */
     public void run() {
         Throwable error = null;
         try {
@@ -260,10 +271,10 @@ public final class InboundConnection {
     private void handleUkey2ClientFinish(byte[] raw)
             throws HandshakeException, AlertException, SignatureException {
         handshake.parseHandshakeMessage(raw);
-        // Quick Share does not use the UKEY2 out-of-band auth-string comparison
-        // (the paired-key frame dance replaces it), but the ukey2 library only
-        // marks the handshake finished after getVerificationString + verifyHandshake.
-        handshake.getVerificationString(6);
+        // Nearby Connections takes 32 bytes of the verification string as its authentication
+        // token, and Quick Share's PIN is derived from that. The ukey2 library also only marks
+        // the handshake finished after getVerificationString + verifyHandshake.
+        authToken = handshake.getVerificationString(32);
         handshake.verifyHandshake();
         connectionContext = handshake.toConnectionContext();
         state = State.AWAIT_CONNECTION_RESPONSE;
@@ -659,6 +670,25 @@ public final class InboundConnection {
             // The sender may already be gone; we are closing either way.
         } finally {
             state = State.CLOSED;
+        }
+    }
+
+    /**
+     * The user stopped the transfer while it came in: tell the sender and close. The host closes
+     * the socket shortly after, once the frames are out.
+     */
+    public void cancel() {
+        if (state != State.RECEIVING && state != State.AWAIT_CONSENT) {
+            return;
+        }
+        state = State.CLOSED;
+        try {
+            sendSharingFrame(Protocol.V1Frame.newBuilder().setType(Protocol.V1Frame.FrameType.CANCEL));
+            sendOfflineFrame(V1Frame.newBuilder()
+                    .setType(V1Frame.FrameType.DISCONNECTION)
+                    .setDisconnection(OfflineWireFormatsProto.DisconnectionFrame.newBuilder()));
+        } catch (Exception ignored) {
+            // The sender may already be gone; we are closing either way.
         }
     }
 

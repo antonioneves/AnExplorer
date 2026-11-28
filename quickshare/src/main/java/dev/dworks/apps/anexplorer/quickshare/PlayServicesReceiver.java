@@ -8,8 +8,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.os.Handler;
-import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.SystemClock;
@@ -41,7 +39,6 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -53,91 +50,23 @@ import java.util.concurrent.Executors;
 import dev.dworks.apps.anexplorer.protocol.EndpointInfo;
 
 /**
- * Receives files and texts with Quick Share / Nearby Share.
+ * Receives Quick Share through Play services' Nearby Connections, for TVs older than Android 10,
+ * which can't open the Bluetooth LE channel {@link DirectReceiver} listens on.
  *
- * <p>Advertises through Play services' Nearby Connections under Quick Share's own service id,
- * so phones find the device the way they find each other: over Bluetooth as well as Wi-Fi, and
- * move the files over whatever link suits (Wi-Fi Direct, hotspot, the local network). Recent
- * Pixels leave Wi-Fi while Quick Share is open, so a receiver reachable only on the local
- * network is never found. Nearby Connections handles the connection and its encryption; this
- * class speaks the sharing frames on top (public Apache-2.0 protos, as in NearDrop).
+ * <p>Advertises under Quick Share's own service id, so phones find the device the way they
+ * find each other. Nearby Connections handles the connection and its encryption; this class
+ * speaks the sharing frames on top (public Apache-2.0 protos, as in NearDrop). Play services
+ * moves the files over Wi-Fi Direct when the phone is off Wi-Fi, which takes many TVs off
+ * the router and breaks the transfer; {@link DirectReceiver} hosts that link itself instead.
  *
  * <p>Everything runs on the main thread, except file copies, and the listener is called there.
  */
-public class QuickShareReceiver {
-
-    /** What a sender offers, while it waits for the user to answer */
-    public static final class Incoming {
-        public final int transferId;
-        /** Null when the sender hides its name, as phones do unless this device is a contact */
-        public final String deviceName;
-        /** What the sender shows; null if Nearby gave no token */
-        public final String pin;
-        public final List<String> fileNames;
-        public final List<String> textTitles;
-
-        Incoming(int transferId, String deviceName, String pin, List<String> fileNames,
-                 List<String> textTitles) {
-            this.transferId = transferId;
-            this.deviceName = deviceName;
-            this.pin = pin;
-            this.fileNames = Collections.unmodifiableList(fileNames);
-            this.textTitles = Collections.unmodifiableList(textTitles);
-        }
-    }
-
-    /** Where received files go; asked again for each transfer */
-    public interface Destination {
-        /** The folder files are written to directly, which needs all-files access outside the app's own */
-        File getFolder();
-
-        /**
-         * A folder under Download to save into through MediaStore instead, which needs no storage
-         * access, or null to write to {@link #getFolder()}. Used on Android 10 and later.
-         */
-        String getDownloadsFolder();
-    }
-
-    public interface Listener {
-        /** Senders can now find this device */
-        void onVisible();
-
-        /** Advertising failed, usually for a missing Nearby devices permission; nothing more will come */
-        void onStartFailed(Exception error);
-
-        /** A sender waits for the user's answer, to give with {@link #respond} */
-        void onIncoming(Incoming incoming);
-
-        /** The user accepted and the files are coming */
-        void onReceiving(int transferId);
-
-        /** How much of all the files has arrived, a few times a second at most */
-        void onProgress(int transferId, long bytes, long totalBytes);
-
-        /** Everything arrived; the count is 0 when only texts came */
-        void onReceived(int transferId, String deviceName, int fileCount);
-
-        void onTextReceived(int transferId, String deviceName, String text);
-
-        /** A transfer the user was asked about failed, or the sender cancelled it */
-        void onFailed(int transferId, String deviceName);
-
-        /** The user cancelled the transfer while it came in */
-        void onCancelled(int transferId);
-
-        /** The transfer is over, however it ended */
-        void onFinished(int transferId);
-    }
+final class PlayServicesReceiver extends QuickShareReceiver {
 
     private static final String TAG = "QuickShareReceive";
     /** Play services took under a second to drop a killed process's advertising; this leaves room */
     private static final long PROCESS_SETTLE_MS = 3000;
 
-    private final Context context;
-    private final Destination destination;
-    private final Listener listener;
-    /** Listener calls, Nearby callbacks and session bookkeeping. */
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     /** Copies received files into place, off the main thread. */
     private final ExecutorService fileExecutor = Executors.newSingleThreadExecutor();
     private final ConnectionsClient connectionsClient;
@@ -147,14 +76,12 @@ public class QuickShareReceiver {
     private final Map<Integer, TransferSession> transfers = new HashMap<>();
     private int transferIdCounter = 1;
 
-    public QuickShareReceiver(Context context, Destination destination, Listener listener) {
-        this.context = context.getApplicationContext();
+    PlayServicesReceiver(Context context, Destination destination, Listener listener) {
+        super(context, destination, listener);
         this.connectionsClient = Nearby.getConnectionsClient(context);
-        this.destination = destination;
-        this.listener = listener;
     }
 
-    /** Makes this device visible to senders */
+    @Override
     public void start() {
         if (advertising) {
             return;
@@ -206,7 +133,7 @@ public class QuickShareReceiver {
                 });
     }
 
-    /** Hides this device and drops any transfer under way; the receiver can't be started again */
+    @Override
     public void stop() {
         mainHandler.removeCallbacks(startAdvertising);
         if (advertising) {
@@ -220,7 +147,7 @@ public class QuickShareReceiver {
         fileExecutor.shutdown();
     }
 
-    /** Answers a transfer reported by {@link Listener#onIncoming} */
+    @Override
     public void respond(int transferId, boolean accept) {
         TransferSession session = transfers.get(transferId);
         if (session == null) {
@@ -234,7 +161,7 @@ public class QuickShareReceiver {
         }
     }
 
-    /** Stops a transfer that is coming in, telling the sender, and throws away what came of it */
+    @Override
     public void cancel(int transferId) {
         TransferSession session = transfers.get(transferId);
         if (session != null) {
@@ -286,23 +213,6 @@ public class QuickShareReceiver {
         } catch (IllegalArgumentException ignored) {
         }
         return null;
-    }
-
-    private static File makeUniqueFile(File dir, String name) {
-        File file = new File(dir, name);
-        if (!file.exists()) {
-            return file;
-        }
-        int dot = name.lastIndexOf('.');
-        String base = dot > 0 ? name.substring(0, dot) : name;
-        String ext = dot > 0 ? name.substring(dot) : "";
-        for (int i = 1; i < 100; i++) {
-            File candidate = new File(dir, base + " (" + i + ")" + ext);
-            if (!candidate.exists()) {
-                return candidate;
-            }
-        }
-        return new File(dir, base + " (" + System.currentTimeMillis() + ")" + ext);
     }
 
     private void onSessionFinished(TransferSession session) {

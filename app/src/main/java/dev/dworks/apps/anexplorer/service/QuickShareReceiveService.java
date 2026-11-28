@@ -147,7 +147,7 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     public void onCreate() {
         super.onCreate();
         createNotificationChannel();
-        receiver = new QuickShareReceiver(this, destination, this);
+        receiver = QuickShareReceiver.create(this, destination, this);
         startForeground(NOTIFICATION_ID, buildForegroundNotification(
                 getString(R.string.quickshare_receive_title),
                 getString(R.string.quickshare_receive_waiting)));
