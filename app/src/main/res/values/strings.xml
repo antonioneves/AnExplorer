@@ -212,6 +212,7 @@
     <string name="quickshare_receive_not_visible">Not visible to nearby devices</string>
     <string name="quickshare_receive_appear_as">You\'ll appear as</string>
     <string name="quickshare_receive_sharing_with_you">Sharing with you</string>
+    <string name="quickshare_transfers">Sharing</string>
     <string name="quickshare_receive_ready">Ready to receive</string>
     <string name="quickshare_receive_off">Turn on Quick Share to receive</string>
     <string name="menu_quickshare">Quick Share</string>
@@ -228,6 +229,8 @@
     <string name="quickshare_send_declined">%1$s declined</string>
     <string name="quickshare_send_failed">Couldn\'t send</string>
     <string name="quickshare_send_done">Done</string>
+    <string name="quickshare_send_busy">Wait for the file being sent to finish first</string>
+    <string name="quickshare_send_background">You can go back: sending carries on, and the Quick Share tab shows how it\'s going</string>
     <string name="quickshare_send_unknown_device">Nearby device</string>
     <string name="quickshare_send_nearby_phone">Nearby phone</string>
     <string name="quickshare_send_nearby_tablet">Nearby tablet</string>
@@ -240,10 +243,14 @@
     <string name="quickshare_receive_nfiles">%1$d files</string>
     <string name="quickshare_receive_channel">Quick Share</string>
     <string name="quickshare_receive_channel_desc">Incoming Quick Share transfers</string>
+    <string name="quickshare_result_channel">Quick Share results</string>
+    <string name="quickshare_result_channel_desc">When a Quick Share transfer finishes, fails or is cancelled</string>
     <string name="quickshare_receive_from">From %1$s</string>
     <string name="quickshare_receive_saved">%1$d file(s) saved to %2$s</string>
     <string name="quickshare_receive_hint">On your phone, tap Share, then Quick Share, and pick %1$s.</string>
     <string name="quickshare_receive_receiving">Receiving…</string>
+    <string name="quickshare_send_sending">Sending…</string>
+    <string name="quickshare_cancelled">Cancelled</string>
     <string name="quickshare_receive_progress">%1$s of %2$s</string>
     <string name="quickshare_receive_failed">Transfer didn\'t complete</string>
     <string name="quickshare_receive_unknown_device">A nearby device</string>

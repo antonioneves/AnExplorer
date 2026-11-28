@@ -60,6 +60,7 @@ public class AppSettings {
     public static final String KEY_VIEW_MODE = "viewMode";
     public static final String KEY_QUICKSHARE_FOLDER = "quickShareFolder";
     public static final String KEY_QUICKSHARE_AT_STARTUP = "quickShareAtStartup";
+    private static final String KEY_QUICKSHARE_RECEIVING = "quickShareReceiving";
     public static final String KEY_DROPBOX_CLIENT_ID = "dropboxClientId";
     public static final String KEY_ONEDRIVE_CLIENT_ID = "oneDriveClientId";
     public static final String KEY_BOX_CLIENT_ID = "boxClientId";
@@ -150,6 +151,15 @@ public class AppSettings {
     /** Whether the TV becomes visible to Quick Share senders as soon as it starts */
     public static boolean isQuickShareAtStartup(Context context) {
         return prefs(context).getBoolean(KEY_QUICKSHARE_AT_STARTUP, true);
+    }
+
+    /** Whether receiving was on and not stopped on purpose, e.g. when the app was force stopped */
+    public static boolean isQuickShareReceiving(Context context) {
+        return prefs(context).getBoolean(KEY_QUICKSHARE_RECEIVING, false);
+    }
+
+    public static void setQuickShareReceiving(Context context, boolean receiving) {
+        prefs(context).edit().putBoolean(KEY_QUICKSHARE_RECEIVING, receiving).apply();
     }
 
     public static boolean isDefaultQuickShareFolder(Context context) {

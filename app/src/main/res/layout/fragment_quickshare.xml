@@ -193,6 +193,7 @@
             android:orientation="vertical">
 
             <TextView
+                android:id="@+id/card_title"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="12dp"
@@ -234,15 +235,6 @@
                         android:textColor="?attr/colorOnSurfaceVariant"
                         tools:text="Ready to receive" />
 
-                    <com.google.android.material.progressindicator.LinearProgressIndicator
-                        android:id="@+id/progress"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="16dp"
-                        android:max="1000"
-                        android:visibility="gone"
-                        app:trackCornerRadius="4dp"
-                        app:trackThickness="8dp" />
 
                     <TextView
                         android:id="@+id/hint"
@@ -253,6 +245,31 @@
                         android:textAppearance="?attr/textAppearanceBodyMedium"
                         android:textColor="?attr/colorOnSurfaceVariant"
                         tools:text="On your phone, tap Share, then Quick Share, and pick Living Room TV." />
+
+                    <!-- Files coming in, then files going out, each drawn the same way -->
+                    <include
+                        android:id="@+id/receive_row"
+                        layout="@layout/item_quickshare_transfer"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:visibility="gone" />
+
+                    <!-- Sending shows under receiving, in the same card -->
+                    <com.google.android.material.divider.MaterialDivider
+                        android:id="@+id/send_divider"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:layout_marginBottom="16dp"
+                        android:visibility="gone" />
+
+                    <!-- A send carrying on after its screen was left -->
+                    <include
+                        android:id="@+id/send_row"
+                        layout="@layout/item_quickshare_transfer"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:visibility="gone" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
         </LinearLayout>

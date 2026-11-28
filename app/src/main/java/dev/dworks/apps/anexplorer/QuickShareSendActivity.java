@@ -25,10 +25,13 @@ import dev.dworks.apps.anexplorer.common.ActionBarActivity;
 import dev.dworks.apps.anexplorer.fragment.QuickShareFragment;
 import dev.dworks.apps.anexplorer.protocol.EndpointInfo;
 import dev.dworks.apps.anexplorer.quickshare.QuickShareSender;
+import dev.dworks.apps.anexplorer.service.QuickShareSendService;
 
 /**
  * Sends the files it is given with Quick Share: lists the nearby phones that are ready to
- * receive, and once one is picked shows its PIN and how the transfer goes. Leaving cancels.
+ * receive, and once one is picked shows its PIN and how the transfer goes. Leaving before a
+ * device is picked cancels; after that the send goes on in {@link QuickShareSendService}, and
+ * opening this screen with no files shows it again.
  */
 public class QuickShareSendActivity extends ActionBarActivity implements QuickShareSender.Listener {
 
@@ -61,22 +64,52 @@ public class QuickShareSendActivity extends ActionBarActivity implements QuickSh
         pin = findViewById(R.id.pin);
         hint = findViewById(R.id.hint);
         action = findViewById(R.id.action);
-        action.setOnClickListener(v -> finish());
+        action.setOnClickListener(v -> onAction());
 
         ArrayList<Uri> uris = getIntent().getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-        List<QuickShareSender.SendFile> files = loadFiles(uris);
-        if (files.isEmpty()) {
+        boolean fresh = false;
+        if (uris != null && !uris.isEmpty()) {
+            if (QuickShareSendService.isBusy()) {
+                // One send at a time; this shows the one under way instead
+                Toast.makeText(this, R.string.quickshare_send_busy, Toast.LENGTH_LONG).show();
+            } else {
+                List<QuickShareSender.SendFile> files = loadFiles(uris);
+                if (!files.isEmpty()) {
+                    QuickShareSendService.create(this, files, files.size() == 1 ? files.get(0).name
+                            : getString(R.string.quickshare_receive_nfiles, files.size()));
+                    fresh = true;
+                }
+            }
+        }
+        sender = QuickShareSendService.get();
+        if (sender == null || (!fresh && sender.getTarget() == null)) {
+            sender = null;
             finish();
             return;
         }
-        showFiles(files);
-        sender = new QuickShareSender(this, files, this);
+        QuickShareSendService.addListener(this);
+        showFiles();
+        if (!fresh) {
+            onStatusChanged(sender.getStatus(), QuickShareSendService.getProgress());
+            return;
+        }
         onStatusChanged(QuickShareSender.Status.SEARCHING, 0);
-        if (QuickShareFragment.hasPermissions(this, QuickShareFragment.sendPermissions())) {
+        final String[] permissions = QuickShareFragment.withNotifications(QuickShareFragment.sendPermissions());
+        if (QuickShareFragment.hasPermissions(this, permissions)) {
             sender.startDiscovery();
         } else {
-            requestPermissions(QuickShareFragment.sendPermissions(), REQUEST_NEARBY);
+            requestPermissions(permissions, REQUEST_NEARBY);
         }
+    }
+
+    /** Cancel stops the send wherever it has got to; Done puts away one that ended */
+    private void onAction() {
+        if (QuickShareSendService.isFinished(sender.getStatus())) {
+            QuickShareSendService.clear();
+        } else if (sender.getTarget() != null) {
+            QuickShareSendService.cancel();
+        }
+        finish();
     }
 
     @Override
@@ -96,7 +129,11 @@ public class QuickShareSendActivity extends ActionBarActivity implements QuickSh
     @Override
     protected void onDestroy() {
         if (sender != null) {
-            sender.cancel();
+            QuickShareSendService.removeListener(this);
+            // Still choosing a device: nothing is under way to carry on with
+            if (sender.getTarget() == null && sender == QuickShareSendService.get()) {
+                QuickShareSendService.cancel();
+            }
         }
         super.onDestroy();
     }
@@ -125,15 +162,10 @@ public class QuickShareSendActivity extends ActionBarActivity implements QuickSh
         return files;
     }
 
-    private void showFiles(List<QuickShareSender.SendFile> files) {
-        long total = 0;
-        for (QuickShareSender.SendFile file : files) {
-            total += Math.max(file.size, 0);
-        }
-        String size = Formatter.formatShortFileSize(this, total);
-        ((TextView) findViewById(R.id.files_title)).setText(files.size() == 1 ? files.get(0).name
-                : getString(R.string.quickshare_receive_nfiles, files.size()));
-        ((TextView) findViewById(R.id.files_summary)).setText(size);
+    private void showFiles() {
+        ((TextView) findViewById(R.id.files_title)).setText(QuickShareSendService.getSummary());
+        ((TextView) findViewById(R.id.files_summary)).setText(
+                Formatter.formatShortFileSize(this, QuickShareSendService.getSize()));
     }
 
     @Override
@@ -152,9 +184,10 @@ public class QuickShareSendActivity extends ActionBarActivity implements QuickSh
         for (QuickShareSender.Device device : devices) {
             View item = inflater.inflate(R.layout.item_quickshare_device, devicesView, false);
             ((ImageView) item.findViewById(R.id.icon)).setImageResource(deviceIcon(device.type));
-            ((TextView) item.findViewById(R.id.name)).setText(deviceName(device));
+            ((TextView) item.findViewById(R.id.name)).setText(
+                    QuickShareSendService.deviceName(this, device));
             if (sender.getTarget() == null) {
-                item.setOnClickListener(v -> sender.send(device));
+                item.setOnClickListener(v -> QuickShareSendService.send(this, device));
             } else {
                 item.setFocusable(false);
                 item.setClickable(false);
@@ -178,26 +211,10 @@ public class QuickShareSendActivity extends ActionBarActivity implements QuickSh
         }
     }
 
-    private String deviceName(QuickShareSender.Device device) {
-        if (device.name != null) {
-            return device.name;
-        }
-        switch (device.type) {
-            case PHONE:
-                return getString(R.string.quickshare_send_nearby_phone);
-            case TABLET:
-                return getString(R.string.quickshare_send_nearby_tablet);
-            case LAPTOP:
-                return getString(R.string.quickshare_send_nearby_computer);
-            default:
-                return getString(R.string.quickshare_send_unknown_device);
-        }
-    }
-
     @Override
     public void onStatusChanged(QuickShareSender.Status state, int progress) {
         final QuickShareSender.Device target = sender.getTarget();
-        final String name = target == null ? null : deviceName(target);
+        final String name = target == null ? null : QuickShareSendService.deviceName(this, target);
         final boolean searching = state == QuickShareSender.Status.SEARCHING;
         final boolean hasDevices = devicesView.getChildCount() > 0;
         icon.setVisibility(searching && hasDevices ? View.GONE : View.VISIBLE);
@@ -227,7 +244,7 @@ public class QuickShareSendActivity extends ActionBarActivity implements QuickSh
                 break;
             case CONNECTING:
                 status.setText(getString(R.string.quickshare_send_connecting, name));
-                hint.setVisibility(View.GONE);
+                hint.setText(R.string.quickshare_send_background);
                 break;
             case WAITING:
                 status.setText(getString(R.string.quickshare_send_waiting, name));
@@ -236,7 +253,7 @@ public class QuickShareSendActivity extends ActionBarActivity implements QuickSh
             case SENDING:
                 status.setText(String.format(Locale.getDefault(),
                         getString(R.string.quickshare_send_progress), progress));
-                hint.setVisibility(View.GONE);
+                hint.setText(R.string.quickshare_send_background);
                 break;
             case SENT:
                 status.setText(getString(R.string.quickshare_send_sent, name));
@@ -251,9 +268,7 @@ public class QuickShareSendActivity extends ActionBarActivity implements QuickSh
                 hint.setVisibility(View.GONE);
                 break;
         }
-        boolean finished = state == QuickShareSender.Status.SENT || state == QuickShareSender.Status.DECLINED
-                || state == QuickShareSender.Status.FAILED;
-        action.setText(finished ? R.string.quickshare_send_done : android.R.string.cancel);
+        action.setText(QuickShareSendService.isFinished(state) ? R.string.quickshare_send_done : android.R.string.cancel);
     }
 
     @Override

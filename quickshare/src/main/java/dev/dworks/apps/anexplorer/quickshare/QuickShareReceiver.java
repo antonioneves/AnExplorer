@@ -121,6 +121,9 @@ public class QuickShareReceiver {
         /** A transfer the user was asked about failed, or the sender cancelled it */
         void onFailed(int transferId, String deviceName);
 
+        /** The user cancelled the transfer while it came in */
+        void onCancelled(int transferId);
+
         /** The transfer is over, however it ended */
         void onFinished(int transferId);
     }
@@ -198,6 +201,14 @@ public class QuickShareReceiver {
             session.accept();
         } else {
             session.reject();
+        }
+    }
+
+    /** Stops a transfer that is coming in, telling the sender, and throws away what came of it */
+    public void cancel(int transferId) {
+        TransferSession session = transfers.get(transferId);
+        if (session != null) {
+            session.cancel();
         }
     }
 
@@ -520,6 +531,21 @@ public class QuickShareReceiver {
             if (announced) {
                 listener.onFailed(transferId, deviceName);
             }
+            onSessionFinished(this);
+        }
+
+        void cancel() {
+            if (state != State.RECEIVING) {
+                return;
+            }
+            Log.i(TAG, "User cancelled transfer " + transferId);
+            state = State.DONE;
+            sendFrame(Protocol.V1Frame.newBuilder().setType(Protocol.V1Frame.FrameType.CANCEL));
+            discardPartialPayloads();
+            fileExecutor.execute(this::deletePendingEntries);
+            // Gives the cancel frame a moment to reach the sender
+            mainHandler.postDelayed(() -> connectionsClient.disconnectFromEndpoint(endpointId), 500);
+            listener.onCancelled(transferId);
             onSessionFinished(this);
         }
 

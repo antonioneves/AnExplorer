@@ -41,6 +41,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Quick Share shows how transfers are going, and when they end -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Voice search listens through the system's recognizer -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="com.android.providers.tv.permission.WRITE_EPG_DATA" />
@@ -239,6 +241,10 @@
         <service
             android:name=".service.QuickShareReceiveService"
             android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <service
+            android:name=".service.QuickShareSendService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 

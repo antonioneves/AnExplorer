@@ -130,6 +130,7 @@ import dev.dworks.apps.anexplorer.libcore.io.IoUtils;
 import dev.dworks.apps.anexplorer.misc.AnalyticsManager;
 import dev.dworks.apps.anexplorer.ui.SearchPillDrawable;
 import dev.dworks.apps.anexplorer.ui.VoiceSearch;
+import dev.dworks.apps.anexplorer.service.QuickShareReceiveService;
 import dev.dworks.apps.anexplorer.service.TransferService;
 import dev.dworks.apps.anexplorer.misc.AsyncTask;
 import dev.dworks.apps.anexplorer.misc.ConnectionUtils;
@@ -273,6 +274,7 @@ public class DocumentsActivity extends BaseActivity implements MenuItem.OnMenuIt
 */
         super.onCreate(icicle);
         Trakt.sync(this, false);
+        resumeQuickShare();
         // Android 16 no longer calls onBackPressed() for apps targeting it
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -1011,6 +1013,18 @@ public class DocumentsActivity extends BaseActivity implements MenuItem.OnMenuIt
             return true;
         }
         return false;
+    }
+
+    /**
+     * A force stop ends receiving and keeps Android from starting the app until it's opened,
+     * so opening it picks receiving up again, unless it was stopped on purpose.
+     */
+    private void resumeQuickShare() {
+        if (AppSettings.isQuickShareAtStartup(this) && AppSettings.isQuickShareReceiving(this)
+                && QuickShareFragment.hasNearbyPermissions(this)
+                && !QuickShareReceiveService.isRunning(this)) {
+            QuickShareReceiveService.start(this);
+        }
     }
 
     private void openQuickShareReceiver() {

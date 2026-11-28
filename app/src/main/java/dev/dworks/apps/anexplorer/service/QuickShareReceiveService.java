@@ -51,6 +51,8 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     public static final String ACTION_QUICKSHARE_RECEIVED = "dev.dworks.apps.anexplorer.action.QUICKSHARE_RECEIVED";
     /** A transfer failed or was cancelled by the sender; extras: device name. */
     public static final String ACTION_QUICKSHARE_FAILED = "dev.dworks.apps.anexplorer.action.QUICKSHARE_FAILED";
+    public static final String ACTION_QUICKSHARE_CANCELLED = "dev.dworks.apps.anexplorer.action.QUICKSHARE_CANCELLED";
+    private static final String ACTION_CANCEL = "dev.dworks.apps.anexplorer.action.QUICKSHARE_CANCEL";
     /** A text item (plain text, link, ...) arrived; extras: device name, text. */
     public static final String ACTION_QUICKSHARE_TEXT = "dev.dworks.apps.anexplorer.action.QUICKSHARE_TEXT";
 
@@ -70,11 +72,17 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     private static volatile Bundle sProgress;
 
     private static final String CHANNEL_ID = "quickshare_receive";
+    /** Results pop up over whatever is on screen; progress stays quietly in the panel */
+    public static final String CHANNEL_RESULT = "quickshare_result";
     private static final int NOTIFICATION_ID = 917;
     /** MediaStore's folder under Download, for the default destination */
     private static final String DOWNLOADS_FOLDER = "Quick Share";
 
     private QuickShareReceiver receiver;
+    /** The accepted transfer whose files are coming in, or -1 */
+    private int receivingId = -1;
+    private String foregroundTitle;
+    private String foregroundText;
 
     public static void start(Context context) {
         Intent intent = new Intent(context, QuickShareReceiveService.class);
@@ -98,6 +106,13 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
         intent.setAction(ACTION_START);
         intent.putExtra(EXTRA_ACCEPT, accept);
         intent.putExtra(EXTRA_TRANSFER_ID, transferId);
+        context.startService(intent);
+    }
+
+    /** Stops the transfer coming in, if there is one */
+    public static void cancel(Context context) {
+        Intent intent = new Intent(context, QuickShareReceiveService.class);
+        intent.setAction(ACTION_CANCEL);
         context.startService(intent);
     }
 
@@ -143,8 +158,15 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            AppSettings.setQuickShareReceiving(this, false);
             stopSelf();
             return START_NOT_STICKY;
+        }
+        if (ACTION_CANCEL.equals(action)) {
+            if (receivingId >= 0) {
+                receiver.cancel(receivingId);
+            }
+            return START_STICKY;
         }
         if (intent != null && intent.hasExtra(EXTRA_ACCEPT)) {
             int transferId = intent.getIntExtra(EXTRA_TRANSFER_ID, -1);
@@ -156,6 +178,11 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
             receiver.respond(transferId, intent.getBooleanExtra(EXTRA_ACCEPT, false));
             return START_STICKY;
         }
+        // Notifications may only just have been allowed, after the first one was dropped
+        if (foregroundTitle != null) {
+            updateForegroundNotification(foregroundTitle, foregroundText);
+        }
+        AppSettings.setQuickShareReceiving(this, true);
         receiver.start();
         return START_STICKY;
     }
@@ -236,6 +263,7 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
 
     @Override
     public void onReceiving(int transferId) {
+        receivingId = transferId;
         updateForegroundNotification(getString(R.string.quickshare_receive_title),
                 getString(R.string.quickshare_receive_receiving));
         broadcast(new Intent(ACTION_QUICKSHARE_RECEIVING));
@@ -293,7 +321,17 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     }
 
     @Override
+    public void onCancelled(int transferId) {
+        showResultNotification(transferId, getString(R.string.quickshare_receive_title),
+                getString(R.string.quickshare_cancelled));
+        broadcast(new Intent(ACTION_QUICKSHARE_CANCELLED));
+    }
+
+    @Override
     public void onFinished(int transferId) {
+        if (receivingId == transferId) {
+            receivingId = -1;
+        }
         // Received files are written directly, not through the provider, so the free space shown is stale
         ExternalStorageProvider.notifyRootsChanged(this);
         if (sProgress != null) {
@@ -331,6 +369,7 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
 
     private void createNotificationChannel() {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        createResultChannel(this);
         NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID,
                 getString(R.string.quickshare_receive_channel),
@@ -339,7 +378,16 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
         nm.createNotificationChannel(channel);
     }
 
+    public static void createResultChannel(Context context) {
+        NotificationChannel channel = new NotificationChannel(CHANNEL_RESULT,
+                context.getString(R.string.quickshare_result_channel), NotificationManager.IMPORTANCE_HIGH);
+        channel.setDescription(context.getString(R.string.quickshare_result_channel_desc));
+        ((NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE)).createNotificationChannel(channel);
+    }
+
     private Notification buildForegroundNotification(String title, String text) {
+        foregroundTitle = title;
+        foregroundText = text;
         return foregroundNotification(title, text).build();
     }
 
@@ -363,7 +411,7 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     }
 
     private void showResultNotification(int transferId, String title, String text) {
-        Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+        Notification notification = new NotificationCompat.Builder(this, CHANNEL_RESULT)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
