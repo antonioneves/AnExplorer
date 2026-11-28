@@ -100,6 +100,16 @@
         <item name="android:textColorSecondary">?attr/colorOnSurfaceVariant</item>
     </style>
 
+    <!-- Only the dialog shows: whatever was on screen stays visible behind it -->
+    <style name="DocumentsTheme.Translucent">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+
     <style name="DocumentsTheme.DailogPIN">
         <item name="android:windowNoTitle">true</item>
     </style>

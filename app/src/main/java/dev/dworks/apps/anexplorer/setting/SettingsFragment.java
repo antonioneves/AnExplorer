@@ -6,11 +6,15 @@ import android.app.FragmentManager;
 import android.app.FragmentTransaction;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.preference.PreferenceManager;
+import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.LayoutInflater;
@@ -70,6 +74,7 @@ public class SettingsFragment extends Fragment {
     private final Map<String, MaterialSwitch> mSwitches = new HashMap<>();
     private final Map<String, Boolean> mSwitchDefaults = new HashMap<>();
     private View mPinSetRow;
+    private View mOverAppsRow;
 
     public static void show(FragmentManager fm) {
         // Kept when already there, so a recreated activity keeps its scroll position and focus
@@ -190,6 +195,15 @@ public class SettingsFragment extends Fragment {
                         });
             }
         });
+        addSwitch(inflater, section, AppSettings.KEY_QUICKSHARE_AT_STARTUP, R.drawable.ic_root_quickshare,
+                R.string.pref_quickshare_at_startup, R.string.settings_quickshare_at_startup_summary,
+                AppSettings.isQuickShareAtStartup(context));
+        if (overAppsIntent() != null) {
+            mOverAppsRow = addRow(inflater, section, R.drawable.ic_quickshare_over_apps,
+                    R.string.pref_quickshare_over_apps, 0);
+            mOverAppsRow.setOnClickListener(v -> startActivity(overAppsIntent()));
+            updateOverAppsRow();
+        }
 
         section = addSection(inflater, R.string.pref_header_advanced);
         addSwitch(inflater, section, KEY_ADVANCED_DEVICES, R.drawable.ic_root_hdd, R.string.pref_advanced_devices,
@@ -286,6 +300,29 @@ public class SettingsFragment extends Fragment {
     public void onResume() {
         super.onResume();
         updateTraktSummary();
+        // Back from the system setting, which may have changed it
+        updateOverAppsRow();
+    }
+
+    /** The system setting for this app if the TV has that screen, otherwise its list of apps */
+    private Intent overAppsIntent() {
+        final PackageManager pm = getActivity().getPackageManager();
+        Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + getActivity().getPackageName()));
+        if (intent.resolveActivity(pm) == null) {
+            intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION);
+        }
+        return intent.resolveActivity(pm) != null ? intent : null;
+    }
+
+    /** Without Display over other apps, Quick Share requests can only open while the app is in front */
+    private void updateOverAppsRow() {
+        if (mOverAppsRow == null) {
+            return;
+        }
+        ((TextView) mOverAppsRow.findViewById(android.R.id.summary)).setText(
+                Settings.canDrawOverlays(getActivity()) ? R.string.settings_quickshare_over_apps_on
+                        : R.string.settings_quickshare_over_apps_off);
     }
 
     /** The key itself is never shown again once saved, only whether one is set. */

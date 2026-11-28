@@ -17,7 +17,6 @@
 package dev.dworks.apps.anexplorer.fragment;
 
 import android.Manifest;
-import android.app.Dialog;
 import android.app.Fragment;
 import android.app.FragmentManager;
 import android.app.FragmentTransaction;
@@ -26,13 +25,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
-import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
-import android.text.SpannableStringBuilder;
-import android.text.Spanned;
-import android.text.style.RelativeSizeSpan;
-import android.text.style.StyleSpan;
+import android.text.format.Formatter;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -41,6 +36,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
 
 import java.util.Locale;
 
@@ -64,8 +60,9 @@ public class QuickShareFragment extends Fragment implements View.OnClickListener
     private TextView visibility;
     private TextView folder;
     private Button action;
-    private Dialog incomingDialog;
-    private int incomingTransferId = -1;
+    private LinearProgressIndicator progress;
+    /** Screens showing Quick Share now, so accepting a transfer doesn't open a second one */
+    private static int sStarted;
     private boolean standalone;
     // Off once the user stopped receiving, so coming back here doesn't start it again
     private static final int REQUEST_NEARBY = 49;
@@ -84,13 +81,16 @@ public class QuickShareFragment extends Fragment implements View.OnClickListener
                 status.setText(R.string.quickshare_receive_waiting);
             } else if (QuickShareReceiveService.ACTION_QUICKSHARE_STOPPED.equals(receivedAction)) {
                 onStopped();
-            } else if (QuickShareReceiveService.ACTION_QUICKSHARE_INCOMING.equals(receivedAction)) {
-                showIncoming(intent.getExtras());
+            } else if (QuickShareReceiveService.ACTION_QUICKSHARE_RECEIVING.equals(receivedAction)) {
+                status.setText(R.string.quickshare_receive_receiving);
+            } else if (QuickShareReceiveService.ACTION_QUICKSHARE_PROGRESS.equals(receivedAction)) {
+                showProgress(intent.getExtras());
             } else if (QuickShareReceiveService.ACTION_QUICKSHARE_RECEIVED.equals(receivedAction)) {
+                showProgress(null);
                 status.setText(getString(R.string.quickshare_receive_saved,
                         intent.getIntExtra(QuickShareReceiveService.EXTRA_COUNT, 0), folderLabel()));
             } else if (QuickShareReceiveService.ACTION_QUICKSHARE_FAILED.equals(receivedAction)) {
-                dismissIncoming();
+                showProgress(null);
                 status.setText(R.string.quickshare_receive_failed);
             } else if (QuickShareReceiveService.ACTION_QUICKSHARE_TEXT.equals(receivedAction)) {
                 status.setText(R.string.quickshare_receive_ready);
@@ -123,6 +123,7 @@ public class QuickShareFragment extends Fragment implements View.OnClickListener
         status = (TextView) view.findViewById(R.id.status);
         visibility = (TextView) view.findViewById(R.id.visibility);
         action = (Button) view.findViewById(R.id.action);
+        progress = view.findViewById(R.id.progress);
         action.setOnClickListener(this);
         final String deviceName = QuickShare.getDeviceName(getActivity());
         ((TextView) view.findViewById(R.id.hint)).setText(getString(R.string.quickshare_receive_hint,
@@ -152,7 +153,8 @@ public class QuickShareFragment extends Fragment implements View.OnClickListener
         filter.addAction(QuickShareReceiveService.ACTION_QUICKSHARE_STARTED);
         filter.addAction(QuickShareReceiveService.ACTION_QUICKSHARE_VISIBLE);
         filter.addAction(QuickShareReceiveService.ACTION_QUICKSHARE_STOPPED);
-        filter.addAction(QuickShareReceiveService.ACTION_QUICKSHARE_INCOMING);
+        filter.addAction(QuickShareReceiveService.ACTION_QUICKSHARE_RECEIVING);
+        filter.addAction(QuickShareReceiveService.ACTION_QUICKSHARE_PROGRESS);
         filter.addAction(QuickShareReceiveService.ACTION_QUICKSHARE_RECEIVED);
         filter.addAction(QuickShareReceiveService.ACTION_QUICKSHARE_FAILED);
         filter.addAction(QuickShareReceiveService.ACTION_QUICKSHARE_TEXT);
@@ -171,24 +173,47 @@ public class QuickShareFragment extends Fragment implements View.OnClickListener
         } else {
             setRunning(false);
         }
+        showProgress(QuickShareReceiveService.getProgress());
+    }
 
-        // A sender may have asked while this screen wasn't visible
-        Bundle pending = QuickShareReceiveService.getPendingIncoming();
-        if (pending != null) {
-            showIncoming(pending);
+    @Override
+    public void onStart() {
+        super.onStart();
+        sStarted++;
+    }
+
+    @Override
+    public void onStop() {
+        sStarted--;
+        super.onStop();
+    }
+
+    /** Whether a Quick Share screen is on view, even behind a dialog */
+    public static boolean isShowing() {
+        return sStarted > 0;
+    }
+
+    /** The bar and the amount so far while files arrive; null hides the bar */
+    private void showProgress(Bundle values) {
+        if (values == null) {
+            progress.setVisibility(View.GONE);
+            return;
         }
+        long bytes = values.getLong(QuickShareReceiveService.EXTRA_BYTES);
+        long total = values.getLong(QuickShareReceiveService.EXTRA_TOTAL_BYTES);
+        progress.setVisibility(View.VISIBLE);
+        progress.setIndeterminate(total <= 0);
+        progress.setProgressCompat(total > 0 ? (int) (bytes * 1000 / total) : 0, true);
+        status.setText(getString(R.string.quickshare_receive_receiving) + "\n"
+                + getString(R.string.quickshare_receive_progress,
+                Formatter.formatShortFileSize(getActivity(), bytes),
+                Formatter.formatShortFileSize(getActivity(), total)));
     }
 
     @Override
     public void onPause() {
         super.onPause();
         getActivity().unregisterReceiver(mStateReceiver);
-    }
-
-    @Override
-    public void onDestroy() {
-        dismissIncoming();
-        super.onDestroy();
     }
 
     private void setRunning(boolean running) {
@@ -201,64 +226,11 @@ public class QuickShareFragment extends Fragment implements View.OnClickListener
     }
 
     private void onStopped() {
-        dismissIncoming();
         if (standalone) {
             getActivity().finish();
         } else {
             setRunning(false);
         }
-    }
-
-    /**
-     * Asks for consent in the app itself: TV notifications can't show the Accept and
-     * Decline actions, and the dialog buttons work with a remote's D-pad.
-     */
-    private void showIncoming(Bundle incoming) {
-        if (incoming == null) {
-            return;
-        }
-        final int transferId = incoming.getInt(QuickShareReceiveService.EXTRA_TRANSFER_ID, -1);
-        if (transferId == incomingTransferId && incomingDialog != null && incomingDialog.isShowing()) {
-            return;
-        }
-        dismissIncoming();
-        incomingTransferId = transferId;
-        final Context context = getActivity();
-        String deviceName = incoming.getString(QuickShareReceiveService.EXTRA_DEVICE_NAME);
-        incomingDialog = new MaterialAlertDialogBuilder(context)
-                .setTitle(String.format(Locale.US, getString(R.string.quickshare_receive_incoming), deviceName))
-                .setMessage(incomingMessage(incoming))
-                .setCancelable(false)
-                .setPositiveButton(R.string.quickshare_receive_accept, (dialog, which) -> {
-                    QuickShareReceiveService.respond(context, transferId, true);
-                    status.setText(R.string.quickshare_receive_receiving);
-                })
-                .setNegativeButton(R.string.quickshare_receive_decline, (dialog, which) ->
-                        QuickShareReceiveService.respond(context, transferId, false))
-                .show();
-    }
-
-    /** The summary, then the PIN large enough to compare with the phone from the sofa */
-    private CharSequence incomingMessage(Bundle incoming) {
-        final String summary = incoming.getString(QuickShareReceiveService.EXTRA_SUMMARY);
-        final String pin = incoming.getString(QuickShareReceiveService.EXTRA_PIN);
-        if (pin == null) {
-            return summary;
-        }
-        final SpannableStringBuilder message = new SpannableStringBuilder(summary).append("\n\n");
-        final int start = message.length();
-        message.append(getString(R.string.quickshare_receive_pin, pin));
-        message.setSpan(new RelativeSizeSpan(2f), start, message.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        message.setSpan(new StyleSpan(Typeface.BOLD), start, message.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        return message;
-    }
-
-    private void dismissIncoming() {
-        if (incomingDialog != null) {
-            incomingDialog.dismiss();
-            incomingDialog = null;
-        }
-        incomingTransferId = -1;
     }
 
     private void showText(String deviceName, String text) {

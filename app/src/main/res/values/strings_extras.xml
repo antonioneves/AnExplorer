@@ -90,6 +90,11 @@
     <string name="pref_header_advanced">Advanced</string>
     <string name="pref_header_quickshare">Quick Share</string>
     <string name="pref_quickshare_folder">Save received files to</string>
+    <string name="pref_quickshare_at_startup">Receive when the TV starts</string>
+    <string name="settings_quickshare_at_startup_summary">Phones can find the TV without opening the app first</string>
+    <string name="pref_quickshare_over_apps">Show requests in any app</string>
+    <string name="settings_quickshare_over_apps_on">On: requests appear over whatever you\'re watching</string>
+    <string name="settings_quickshare_over_apps_off">Off: requests appear only while this app is open. Select to turn on Display over other apps</string>
     <!-- Folder picker: the first row, which goes to the parent folder -->
     <string name="folder_picker_up">Up one level</string>
     <string name="folder_picker_title">Choose a folder</string>

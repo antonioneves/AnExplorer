@@ -9,6 +9,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.util.Log;
 
@@ -16,6 +17,7 @@ import androidx.annotation.NonNull;
 
 import com.google.android.gms.nearby.Nearby;
 import com.google.android.gms.nearby.connection.AdvertisingOptions;
+import com.google.android.gms.nearby.connection.ConnectionType;
 import com.google.android.gms.nearby.connection.ConnectionInfo;
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback;
 import com.google.android.gms.nearby.connection.ConnectionResolution;
@@ -106,6 +108,9 @@ public class QuickShareReceiver {
         /** The user accepted and the files are coming */
         void onReceiving(int transferId);
 
+        /** How much of all the files has arrived, a few times a second at most */
+        void onProgress(int transferId, long bytes, long totalBytes);
+
         /** Everything arrived; the count is 0 when only texts came */
         void onReceived(int transferId, String deviceName, int fileCount);
 
@@ -149,9 +154,12 @@ public class QuickShareReceiver {
         advertising = true;
         byte[] endpointInfo = EndpointInfo.serialize(QuickShare.getDeviceName(context),
                 EndpointInfo.DeviceType.LAPTOP);
+        // Many TV Wi-Fi chips can't host Wi-Fi Direct and stay on the router at once, so a
+        // disruptive upgrade takes the TV off the network for the whole transfer
         connectionsClient.startAdvertising(endpointInfo, QuickShare.SERVICE_ID, lifecycleCallback,
                         new AdvertisingOptions.Builder()
                                 .setStrategy(Strategy.P2P_POINT_TO_POINT)
+                                .setConnectionType(ConnectionType.NON_DISRUPTIVE)
                                 .build())
                 .addOnSuccessListener(unused -> listener.onVisible())
                 .addOnFailureListener(e -> {
@@ -288,6 +296,10 @@ public class QuickShareReceiver {
         private final List<Uri> pendingUris = new ArrayList<>();
         private int receivedFiles;
         private boolean rejected;
+        /** Bytes arrived per file, against the sizes the sender announced */
+        private final Map<Long, Long> transferredBytes = new HashMap<>();
+        private long totalBytes;
+        private long lastProgressAt;
 
         TransferSession(int transferId, String endpointId, String deviceName, String pin) {
             this.transferId = transferId;
@@ -318,6 +330,11 @@ public class QuickShareReceiver {
                     return;
                 }
                 int status = update.getStatus();
+                if (status == PayloadTransferUpdate.Status.IN_PROGRESS
+                        || status == PayloadTransferUpdate.Status.SUCCESS) {
+                    reportProgress(payloadId, update.getBytesTransferred(),
+                            status == PayloadTransferUpdate.Status.SUCCESS);
+                }
                 if (status == PayloadTransferUpdate.Status.SUCCESS) {
                     Payload payload = filePayloads.remove(payloadId);
                     if (payload != null) {
@@ -396,6 +413,7 @@ public class QuickShareReceiver {
                         List<String> fileNames = new ArrayList<>();
                         for (Protocol.FileMetadata file : introduction.getFileMetadataList()) {
                             pendingFiles.add(file.getPayloadId());
+                            totalBytes += Math.max(0, file.getSize());
                             fileNames.add(file.getName());
                         }
                         List<String> textTitles = new ArrayList<>();
@@ -489,6 +507,7 @@ public class QuickShareReceiver {
             boolean announced = state == State.RECEIVING || state == State.AWAIT_CONSENT;
             state = State.DONE;
             connectionsClient.disconnectFromEndpoint(endpointId);
+            discardPartialPayloads();
             fileExecutor.execute(this::deletePendingEntries);
             if (announced) {
                 listener.onFailed(transferId, deviceName);
@@ -504,6 +523,7 @@ public class QuickShareReceiver {
             Log.i(TAG, deviceName + " disconnected in state " + state);
             boolean wasReceiving = state == State.RECEIVING || state == State.AWAIT_CONSENT;
             state = State.DONE;
+            discardPartialPayloads();
             fileExecutor.execute(this::deletePendingEntries);
             if (wasReceiving && !rejected) {
                 listener.onFailed(transferId, deviceName);
@@ -511,9 +531,53 @@ public class QuickShareReceiver {
             onSessionFinished(this);
         }
 
+        /**
+         * Nearby writes each incoming file into Download as it arrives and leaves the part it
+         * got there when a transfer breaks, so a failed video would quietly use up the space
+         */
+        private void discardPartialPayloads() {
+            final List<Payload> partial = new ArrayList<>(filePayloads.values());
+            filePayloads.clear();
+            for (Payload payload : partial) {
+                connectionsClient.cancelPayload(payload.getId());
+            }
+            fileExecutor.execute(() -> {
+                for (Payload payload : partial) {
+                    Payload.File file = payload.asFile();
+                    if (file == null) {
+                        continue;
+                    }
+                    try {
+                        Uri uri = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? file.asUri() : null;
+                        if (uri != null) {
+                            context.getContentResolver().delete(uri, null, null);
+                        } else if (file.asJavaFile() != null) {
+                            file.asJavaFile().delete();
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "Couldn't delete a partly received file", e);
+                    }
+                }
+            });
+        }
+
         private void sendFrame(Protocol.V1Frame.Builder v1) {
             connectionsClient.sendPayload(endpointId, QuickShare.framePayload(v1))
                     .addOnFailureListener(this::fail);
+        }
+
+        private void reportProgress(long payloadId, long bytes, boolean force) {
+            transferredBytes.put(payloadId, bytes);
+            long now = SystemClock.elapsedRealtime();
+            if (!force && now - lastProgressAt < 500) {
+                return;
+            }
+            lastProgressAt = now;
+            long sum = 0;
+            for (long value : transferredBytes.values()) {
+                sum += value;
+            }
+            listener.onProgress(transferId, sum, Math.max(sum, totalBytes));
         }
 
         private void prepareDestinations() {

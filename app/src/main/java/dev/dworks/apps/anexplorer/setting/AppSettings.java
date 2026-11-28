@@ -59,6 +59,7 @@ public class AppSettings {
     public static final String KEY_RESUME_PLAYBACK = ViewerSettings.KEY_RESUME_PLAYBACK;
     public static final String KEY_VIEW_MODE = "viewMode";
     public static final String KEY_QUICKSHARE_FOLDER = "quickShareFolder";
+    public static final String KEY_QUICKSHARE_AT_STARTUP = "quickShareAtStartup";
     public static final String KEY_DROPBOX_CLIENT_ID = "dropboxClientId";
     public static final String KEY_ONEDRIVE_CLIENT_ID = "oneDriveClientId";
     public static final String KEY_BOX_CLIENT_ID = "boxClientId";
@@ -144,6 +145,11 @@ public class AppSettings {
     public static File getDefaultQuickShareFolder() {
         return new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                 "Quick Share");
+    }
+
+    /** Whether the TV becomes visible to Quick Share senders as soon as it starts */
+    public static boolean isQuickShareAtStartup(Context context) {
+        return prefs(context).getBoolean(KEY_QUICKSHARE_AT_STARTUP, true);
     }
 
     public static boolean isDefaultQuickShareFolder(Context context) {

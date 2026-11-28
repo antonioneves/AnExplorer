@@ -12,6 +12,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 
+import android.text.format.Formatter;
+
 import androidx.core.app.NotificationCompat;
 
 import java.io.File;
@@ -19,15 +21,17 @@ import java.util.List;
 import java.util.Locale;
 
 import dev.dworks.apps.anexplorer.DocumentsActivity;
+import dev.dworks.apps.anexplorer.QuickShareIncomingActivity;
 import dev.dworks.apps.anexplorer.R;
 import dev.dworks.apps.anexplorer.misc.CrashReportingManager;
+import dev.dworks.apps.anexplorer.provider.ExternalStorageProvider;
 import dev.dworks.apps.anexplorer.quickshare.QuickShareReceiver;
 import dev.dworks.apps.anexplorer.setting.AppSettings;
 
 /**
  * Keeps the TV visible to Quick Share / Nearby Share senders while the user wants it, with
  * {@link QuickShareReceiver} doing the receiving. This service asks the user about each
- * transfer, through a notification and a broadcast the open screens show, and reports results.
+ * transfer, through a notification and a dialog over whatever is on screen, and reports results.
  */
 public class QuickShareReceiveService extends Service implements QuickShareReceiver.Listener {
 
@@ -39,6 +43,10 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
 
     /** A sender is waiting for consent; extras: transfer id, device name, summary. */
     public static final String ACTION_QUICKSHARE_INCOMING = "dev.dworks.apps.anexplorer.action.QUICKSHARE_INCOMING";
+    /** The user accepted and the files are arriving. */
+    public static final String ACTION_QUICKSHARE_RECEIVING = "dev.dworks.apps.anexplorer.action.QUICKSHARE_RECEIVING";
+    /** Part of the files arrived; extras: bytes, total bytes. */
+    public static final String ACTION_QUICKSHARE_PROGRESS = "dev.dworks.apps.anexplorer.action.QUICKSHARE_PROGRESS";
     /** A transfer finished; extras: device name, file count. */
     public static final String ACTION_QUICKSHARE_RECEIVED = "dev.dworks.apps.anexplorer.action.QUICKSHARE_RECEIVED";
     /** A transfer failed or was cancelled by the sender; extras: device name. */
@@ -53,9 +61,13 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     public static final String EXTRA_PIN = "pin";
     public static final String EXTRA_COUNT = "count";
     public static final String EXTRA_TEXT = "text";
+    public static final String EXTRA_BYTES = "bytes";
+    public static final String EXTRA_TOTAL_BYTES = "totalBytes";
 
     /** The transfer awaiting consent, so a screen opened later can still ask (TV has no notification actions). */
     private static volatile Bundle sPendingIncoming;
+    /** The transfer under way (bytes, total bytes), so the Quick Share screen opened midway shows it. */
+    private static volatile Bundle sProgress;
 
     private static final String CHANNEL_ID = "quickshare_receive";
     private static final int NOTIFICATION_ID = 917;
@@ -92,6 +104,11 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     /** The transfer waiting for consent (transfer id, device name, summary), or null. */
     public static Bundle getPendingIncoming() {
         return sPendingIncoming;
+    }
+
+    /** How far the transfer under way has got (bytes, total bytes), or null. */
+    public static Bundle getProgress() {
+        return sProgress;
     }
 
     public static boolean isRunning(Context context) {
@@ -212,12 +229,32 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
         bundle.putString(EXTRA_PIN, incoming.pin);
         sPendingIncoming = bundle;
         broadcast(new Intent(ACTION_QUICKSHARE_INCOMING).putExtras(bundle));
+        // Opens from the background only with Display over other apps; otherwise the app
+        // asks as soon as one of its screens is open
+        QuickShareIncomingActivity.show(this);
     }
 
     @Override
     public void onReceiving(int transferId) {
         updateForegroundNotification(getString(R.string.quickshare_receive_title),
                 getString(R.string.quickshare_receive_receiving));
+        broadcast(new Intent(ACTION_QUICKSHARE_RECEIVING));
+    }
+
+    @Override
+    public void onProgress(int transferId, long bytes, long totalBytes) {
+        Bundle progress = new Bundle();
+        progress.putLong(EXTRA_BYTES, bytes);
+        progress.putLong(EXTRA_TOTAL_BYTES, totalBytes);
+        sProgress = progress;
+        String text = getString(R.string.quickshare_receive_progress,
+                Formatter.formatShortFileSize(this, bytes), Formatter.formatShortFileSize(this, totalBytes));
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify(NOTIFICATION_ID, foregroundNotification(getString(R.string.quickshare_receive_receiving), text)
+                .setProgress(1000, totalBytes > 0 ? (int) (bytes * 1000 / totalBytes) : 0, totalBytes <= 0)
+                .setOnlyAlertOnce(true)
+                .build());
+        broadcast(new Intent(ACTION_QUICKSHARE_PROGRESS).putExtras(progress));
     }
 
     @Override
@@ -257,6 +294,13 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
 
     @Override
     public void onFinished(int transferId) {
+        // Received files are written directly, not through the provider, so the free space shown is stale
+        ExternalStorageProvider.notifyRootsChanged(this);
+        if (sProgress != null) {
+            sProgress = null;
+            updateForegroundNotification(getString(R.string.quickshare_receive_title),
+                    getString(R.string.quickshare_receive_visible));
+        }
         Bundle pending = sPendingIncoming;
         if (pending != null && pending.getInt(EXTRA_TRANSFER_ID) == transferId) {
             sPendingIncoming = null;
@@ -296,6 +340,10 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     }
 
     private Notification buildForegroundNotification(String title, String text) {
+        return foregroundNotification(title, text).build();
+    }
+
+    private NotificationCompat.Builder foregroundNotification(String title, String text) {
         Intent stopIntent = new Intent(this, QuickShareReceiveService.class);
         stopIntent.setAction(ACTION_STOP);
         PendingIntent stopPi = PendingIntent.getService(this, 0, stopIntent,
@@ -306,8 +354,7 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
                 .setSmallIcon(R.drawable.ic_stat_server)
                 .setOngoing(true)
                 .setContentIntent(openDocumentsPendingIntent())
-                .addAction(R.drawable.ic_action_stop, getString(R.string.quickshare_receive_stop), stopPi)
-                .build();
+                .addAction(R.drawable.ic_action_stop, getString(R.string.quickshare_receive_stop), stopPi);
     }
 
     private void updateForegroundNotification(String title, String text) {
@@ -343,6 +390,7 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     public void onDestroy() {
         receiver.stop();
         sPendingIncoming = null;
+        sProgress = null;
         broadcast(new Intent(ACTION_QUICKSHARE_STOPPED));
         super.onDestroy();
     }

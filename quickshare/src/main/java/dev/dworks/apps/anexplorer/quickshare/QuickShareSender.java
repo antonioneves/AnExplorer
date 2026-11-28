@@ -10,6 +10,8 @@ import android.util.Log;
 import androidx.annotation.NonNull;
 
 import com.google.android.gms.nearby.Nearby;
+import com.google.android.gms.nearby.connection.ConnectionType;
+import com.google.android.gms.nearby.connection.ConnectionOptions;
 import com.google.android.gms.nearby.connection.ConnectionInfo;
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback;
 import com.google.android.gms.nearby.connection.ConnectionResolution;
@@ -192,7 +194,11 @@ public class QuickShareSender {
         setStatus(Status.CONNECTING);
         byte[] endpointInfo = EndpointInfo.serialize(QuickShare.getDeviceName(context),
                 EndpointInfo.DeviceType.LAPTOP);
-        connectionsClient.requestConnection(endpointInfo, device.endpointId, lifecycleCallback)
+        // Keeps the TV on its Wi-Fi network; see QuickShareReceiver
+        connectionsClient.requestConnection(endpointInfo, device.endpointId, lifecycleCallback,
+                        new ConnectionOptions.Builder()
+                                .setConnectionType(ConnectionType.NON_DISRUPTIVE)
+                                .build())
                 .addOnFailureListener(this::fail);
     }
 

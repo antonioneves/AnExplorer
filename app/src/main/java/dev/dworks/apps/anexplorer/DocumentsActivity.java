@@ -499,6 +499,8 @@ public class DocumentsActivity extends BaseActivity implements MenuItem.OnMenuIt
     public void onResume() {
         super.onResume();
         loadDisplaySettings();
+        // A sender may have asked while another app was in front and the dialog couldn't open
+        QuickShareIncomingActivity.show(this);
         // Away for a while, e.g. on another app, the locked folder locks again; a quick look at
         // a file in a viewer doesn't
         if (mStoppedAt > 0 && SystemClock.elapsedRealtime() - mStoppedAt > LOCKED_FOLDER_TIMEOUT) {

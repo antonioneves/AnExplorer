@@ -23,6 +23,8 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Lets the Quick Share consent dialog open over other apps -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- Quick Share over Bluetooth and Wi-Fi Direct, through Play services' Nearby Connections -->
     <uses-permission android:name="android.permission.BLUETOOTH"
         android:maxSdkVersion="30" />
@@ -37,6 +39,8 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Voice search listens through the system's recognizer -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="com.android.providers.tv.permission.WRITE_EPG_DATA" />
@@ -141,8 +145,16 @@
         </activity>
         <activity
             android:name=".QuickShareReceiveActivity"
+            android:taskAffinity="dev.dworks.apps.anexplorer.quickshare"
             android:theme="@style/DocumentsTheme.Document" >
         </activity>
+
+        <activity
+            android:name=".QuickShareIncomingActivity"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/DocumentsTheme.Translucent" />
 
         <activity
             android:name=".QuickShareSendActivity"
@@ -151,6 +163,13 @@
         <receiver
             android:name=".appshortcut.ShortcutInstaller"
             android:exported="false" />
+        <receiver
+            android:name=".receiver.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
         <receiver
             android:name=".receiver.PackageReceiver"
             android:exported="true">
@@ -220,7 +239,7 @@
             android:name=".service.QuickShareReceiveService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="connectedDevice" />
 
         <provider
             android:name="dev.dworks.apps.anexplorer.provider.ContentProvider"
