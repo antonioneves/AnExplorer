@@ -362,6 +362,49 @@ public class InboundConnectionTest {
     }
 
     @Test
+    public void cancelLeavesTheSenderToHangUp() throws Exception {
+        Pipes pipes = new Pipes();
+        RecordingListener listener = new RecordingListener();
+        InboundConnection connection = new InboundConnection(
+                pipes.receiverInput, pipes.receiverToSender, listener);
+        Thread receiver = startReceiver(connection);
+
+        byte[] file = new byte[1000];
+        SimulatedSender sender = new SimulatedSender(pipes.senderInput, pipes.senderToReceiver);
+        sender.connect();
+        sender.pairAndIntroduce(file, "hi");
+        assertTrue("introduced", listener.introduced.await(5, TimeUnit.SECONDS));
+        connection.accept();
+        sender.readSharingFrame();
+
+        connection.cancel();
+        assertEquals(Protocol.V1Frame.FrameType.CANCEL, sender.readSharingFrame().getV1().getType());
+
+        // A chunk already on its way is answered with a payload cancel, once
+        sender.sendChunk(FILE_PAYLOAD_ID, PayloadType.FILE, file.length, 0, new byte[100], false);
+        sender.sendChunk(FILE_PAYLOAD_ID, PayloadType.FILE, file.length, 100, new byte[100], false);
+        sender.sendKeepAlive();
+        OfflineFrame control = sender.readOfflineFrame();
+        assertEquals(PayloadTransferFrame.PacketType.CONTROL,
+                control.getV1().getPayloadTransfer().getPacketType());
+        assertEquals(PayloadTransferFrame.ControlMessage.EventType.PAYLOAD_CANCELED,
+                control.getV1().getPayloadTransfer().getControlMessage().getEvent());
+        assertEquals(FILE_PAYLOAD_ID, control.getV1().getPayloadTransfer().getPayloadHeader().getId());
+        // Still connected: the keep-alive is answered, and nothing disconnects before the sender
+        assertTrue(sender.readOfflineFrame().getV1().getKeepAlive().getAck());
+        assertEquals(1, listener.closed.getCount());
+
+        sender.sendOfflineFrame(V1Frame.newBuilder()
+                .setType(V1Frame.FrameType.DISCONNECTION)
+                .setDisconnection(OfflineWireFormatsProto.DisconnectionFrame.newBuilder()));
+        assertTrue("closed", listener.closed.await(5, TimeUnit.SECONDS));
+        assertNull("a cancel is not an error", listener.error.get());
+        assertEquals("nothing saved after the cancel", 0, listener.fileContent.size());
+        receiver.join(5000);
+        assertFalse(receiver.isAlive());
+    }
+
+    @Test
     public void rejectsWhenHandshakeFails() throws Exception {
         Pipes pipes = new Pipes();
         RecordingListener listener = new RecordingListener();

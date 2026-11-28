@@ -140,6 +140,8 @@ public final class InboundConnection {
         AWAIT_INTRODUCTION,
         AWAIT_CONSENT,
         RECEIVING,
+        /** We cancelled; waiting for the sender to hang up, as it reports a cancel only then */
+        CANCELLING,
         CLOSED
     }
 
@@ -174,6 +176,8 @@ public final class InboundConnection {
     private final Map<Long, ByteArrayOutputStream> bytesPayloads = new HashMap<>();
     /** Announced files and texts not yet fully received. */
     private final Set<Long> pendingFiles = new HashSet<>();
+    /** Files we told the sender we cancelled, once each */
+    private final Set<Long> refusedFiles = new HashSet<>();
     private final Map<Long, Protocol.TextMetadata> pendingTexts = new HashMap<>();
 
     public InboundConnection(InputStream in, OutputStream out, Listener listener) {
@@ -206,7 +210,7 @@ public final class InboundConnection {
             while (state != State.CLOSED) {
                 byte[] raw = Framing.readFrame(in);
                 if (raw == null) {
-                    if (state != State.CLOSED) {
+                    if (state != State.CLOSED && state != State.CANCELLING) {
                         throw new IOException("Connection closed by peer");
                     }
                     break;
@@ -214,9 +218,9 @@ public final class InboundConnection {
                 dispatch(raw);
             }
         } catch (Exception e) {
-            // Once we closed on purpose (completed or rejected), the host tearing the
-            // socket down is expected and not an error.
-            if (state != State.CLOSED) {
+            // Once we closed on purpose (completed, rejected or cancelled), the host tearing
+            // the socket down is expected and not an error.
+            if (state != State.CLOSED && state != State.CANCELLING) {
                 error = e;
             }
         }
@@ -334,7 +338,9 @@ public final class InboundConnection {
                 }
                 break;
             case DISCONNECTION:
-                if (state == State.RECEIVING && isTransferDone()) {
+                if (state == State.CANCELLING) {
+                    state = State.CLOSED;
+                } else if (state == State.RECEIVING && isTransferDone()) {
                     finish();
                 } else {
                     throw new IOException("Sender disconnected");
@@ -356,7 +362,7 @@ public final class InboundConnection {
         Socket socket = null;
         try {
             WifiDirectPath path = upgrade.prepare();
-            if (path == null || state == State.CLOSED) {
+            if (path == null || state == State.CLOSED || state == State.CANCELLING) {
                 closeUpgrade();
                 return;
             }
@@ -517,6 +523,10 @@ public final class InboundConnection {
     }
 
     private void handlePayloadTransfer(PayloadTransferFrame transfer) throws Exception {
+        if (state == State.CANCELLING) {
+            refuseAfterCancel(transfer);
+            return;
+        }
         if (transfer.getPacketType() == PayloadTransferFrame.PacketType.CONTROL) {
             if (transfer.getControlMessage().getEvent()
                     == PayloadTransferFrame.ControlMessage.EventType.PAYLOAD_CANCELED) {
@@ -613,6 +623,28 @@ public final class InboundConnection {
         }
     }
 
+    /**
+     * What the sender sent before it read our cancel: like Nearby's own receiver, answer the
+     * next chunk of each file with PAYLOAD_CANCELED, which stops it sending and has it report
+     * the transfer as cancelled.
+     */
+    private void refuseAfterCancel(PayloadTransferFrame transfer) throws Exception {
+        if (transfer.getPacketType() != PayloadTransferFrame.PacketType.DATA
+                || transfer.getPayloadHeader().getType() != PayloadType.FILE
+                || (transfer.getPayloadChunk().getFlags() & LAST_CHUNK) != 0
+                || !refusedFiles.add(transfer.getPayloadHeader().getId())) {
+            return;
+        }
+        sendOfflineFrame(V1Frame.newBuilder()
+                .setType(V1Frame.FrameType.PAYLOAD_TRANSFER)
+                .setPayloadTransfer(PayloadTransferFrame.newBuilder()
+                        .setPacketType(PayloadTransferFrame.PacketType.CONTROL)
+                        .setPayloadHeader(transfer.getPayloadHeader())
+                        .setControlMessage(PayloadTransferFrame.ControlMessage.newBuilder()
+                                .setEvent(PayloadTransferFrame.ControlMessage.EventType.PAYLOAD_CANCELED)
+                                .setOffset(transfer.getPayloadChunk().getOffset()))));
+    }
+
     private boolean isTransferDone() {
         return pendingFiles.isEmpty() && pendingTexts.isEmpty();
     }
@@ -674,19 +706,18 @@ public final class InboundConnection {
     }
 
     /**
-     * The user stopped the transfer while it came in: tell the sender and close. The host closes
-     * the socket shortly after, once the frames are out.
+     * The user stopped the transfer while it came in: tell the sender, then keep reading until it
+     * hangs up. A sender that sees the connection drop before it has read the cancel reports the
+     * transfer as failed, so we never disconnect first; the host closes the socket after a few
+     * seconds if the sender doesn't.
      */
     public void cancel() {
         if (state != State.RECEIVING && state != State.AWAIT_CONSENT) {
             return;
         }
-        state = State.CLOSED;
+        state = State.CANCELLING;
         try {
             sendSharingFrame(Protocol.V1Frame.newBuilder().setType(Protocol.V1Frame.FrameType.CANCEL));
-            sendOfflineFrame(V1Frame.newBuilder()
-                    .setType(V1Frame.FrameType.DISCONNECTION)
-                    .setDisconnection(OfflineWireFormatsProto.DisconnectionFrame.newBuilder()));
         } catch (Exception ignored) {
             // The sender may already be gone; we are closing either way.
         }

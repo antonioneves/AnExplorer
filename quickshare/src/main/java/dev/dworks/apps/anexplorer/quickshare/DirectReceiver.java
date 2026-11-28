@@ -75,6 +75,11 @@ final class DirectReceiver extends QuickShareReceiver {
     private static final long SILENCE_TIMEOUT_MS = 45_000;
     /** Time for the last frames to reach the sender before hanging up */
     private static final long CLOSE_DELAY_MS = 1000;
+    /**
+     * How long a sender has to read our cancel and hang up itself, as Nearby gives it; if we
+     * hang up first, it reports the transfer as failed
+     */
+    private static final long CANCEL_CLOSE_DELAY_MS = 5000;
     private static final long PROGRESS_INTERVAL_MS = 500;
 
     private final BluetoothManager bluetoothManager;
@@ -411,7 +416,7 @@ final class DirectReceiver extends QuickShareReceiver {
         /** Set on the main thread before the transfer starts */
         int transferId;
         private InboundConnection connection;
-        private WifiDirectLink link;
+        private volatile WifiDirectLink link;
         private volatile String deviceName;
         private volatile String pin;
         private final Map<Long, ReceivedFile> files = new ConcurrentHashMap<>();
@@ -435,7 +440,8 @@ final class DirectReceiver extends QuickShareReceiver {
         final Runnable watchdog = new Runnable() {
             @Override
             public void run() {
-                if (sessions.get(transferId) != Session.this) {
+                // Once on Wi-Fi, Bluetooth stays quiet and the socket's read timeout takes over
+                if (sessions.get(transferId) != Session.this || (link != null && link.isUpgraded())) {
                     return;
                 }
                 long silent = SystemClock.elapsedRealtime() - bluetoothInput.lastReadAt;
@@ -513,7 +519,7 @@ final class DirectReceiver extends QuickShareReceiver {
             cancelled = true;
             connection.cancel();
             post(() -> listener.onCancelled(transferId));
-            mainHandler.postDelayed(() -> control.execute(this::close), CLOSE_DELAY_MS);
+            mainHandler.postDelayed(() -> control.execute(this::close), CANCEL_CLOSE_DELAY_MS);
         }
 
         /** Hangs up on both links, which ends the connection's thread */

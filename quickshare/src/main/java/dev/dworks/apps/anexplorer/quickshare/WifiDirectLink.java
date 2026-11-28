@@ -54,6 +54,7 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
     private final Closeable prior;
     private boolean owner;
     private boolean closed;
+    private volatile boolean upgraded;
     private HandlerThread thread;
     private WifiP2pManager manager;
     private WifiP2pManager.Channel channel;
@@ -215,6 +216,7 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
     @Override
     public void onUpgraded() {
         Log.i(TAG, "Sender moved to Wi-Fi Direct");
+        upgraded = true;
         try {
             prior.close();
         } catch (IOException ignored) {
@@ -251,6 +253,11 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
             owner = false;
             BUSY.set(false);
         }
+    }
+
+    /** Whether the sender has moved here, leaving Bluetooth silent */
+    boolean isUpgraded() {
+        return upgraded;
     }
 
     private static String randomId(int length) {
