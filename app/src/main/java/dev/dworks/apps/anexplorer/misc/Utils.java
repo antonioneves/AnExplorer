@@ -44,7 +44,6 @@ import android.text.Spanned;
 import android.text.format.DateUtils;
 import android.util.DisplayMetrics;
 import android.view.View;
-import android.webkit.WebView;
 import android.widget.Button;
 
 import androidx.core.os.CancellationSignal;
@@ -372,12 +371,6 @@ public class Utils extends UtilsFlavour{
 
     public static void changeThemeStyle(AppCompatDelegate delegate) {
         int nightMode = Integer.valueOf(AppSettings.getThemeStyle());
-        if (nightMode != AppCompatDelegate.MODE_NIGHT_NO) {
-            try {
-                new WebView(DocumentsApplication.getInstance().getBaseContext());
-            } catch (Exception e) {
-            }
-        }
         AppCompatDelegate.setDefaultNightMode(nightMode);
         delegate.setLocalNightMode(nightMode);
     }
