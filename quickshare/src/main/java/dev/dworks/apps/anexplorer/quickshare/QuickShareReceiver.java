@@ -11,6 +11,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.util.Log;
@@ -129,6 +130,8 @@ public class QuickShareReceiver {
     }
 
     private static final String TAG = "QuickShareReceive";
+    /** Play services took under a second to drop a killed process's advertising; this leaves room */
+    private static final long PROCESS_SETTLE_MS = 3000;
 
     private final Context context;
     private final Destination destination;
@@ -157,6 +160,32 @@ public class QuickShareReceiver {
             return;
         }
         advertising = true;
+        long settle = settleDelay();
+        if (settle > 0) {
+            Log.i(TAG, "Waiting " + settle + " ms for Play services to let go of the last process");
+            mainHandler.postDelayed(startAdvertising, settle);
+        } else {
+            startAdvertising.run();
+        }
+    }
+
+    /**
+     * How long to wait before advertising from a process that has only just started. When the
+     * previous process was killed (a force stop, a reinstall), Play services spends about a
+     * second tearing its advertising down, Bluetooth included; advertising again in the middle
+     * of that piles restarts onto the TV's Bluetooth chip, which has stopped transmitting after it.
+     */
+    private static long settleDelay() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return 0;
+        }
+        long age = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime();
+        return Math.max(0, PROCESS_SETTLE_MS - age);
+    }
+
+    private final Runnable startAdvertising = this::advertise;
+
+    private void advertise() {
         byte[] endpointInfo = EndpointInfo.serialize(QuickShare.getDeviceName(context),
                 EndpointInfo.DeviceType.LAPTOP);
         // Many TV Wi-Fi chips can't host Wi-Fi Direct and stay on the router at once, so a
@@ -179,6 +208,7 @@ public class QuickShareReceiver {
 
     /** Hides this device and drops any transfer under way; the receiver can't be started again */
     public void stop() {
+        mainHandler.removeCallbacks(startAdvertising);
         if (advertising) {
             connectionsClient.stopAdvertising();
             advertising = false;
