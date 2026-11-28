@@ -127,12 +127,16 @@ public class RecycleBin {
         return target;
     }
 
-    /** Deletes an item in the bin for good */
+    /**
+     * Deletes an item in the bin for good. Media storage can remove a file along with its media
+     * entry partway through the unlink, which then fails with ENOENT, so a file that is gone
+     * counts as deleted.
+     */
     public static boolean delete(File file) {
         if (file.isDirectory()) {
             FileUtils.deleteContents(file);
         }
-        final boolean deleted = file.delete();
+        final boolean deleted = file.delete() || !file.exists();
         if (deleted && isBinItem(file)) {
             getInfoFile(file).delete();
         }

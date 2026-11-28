@@ -715,6 +715,7 @@ public class ExternalStorageProvider extends StorageProvider {
     private void notifyRecycleBinChanged() {
         getContext().getContentResolver().notifyChange(
                 DocumentsContract.buildChildDocumentsUri(AUTHORITY, ROOT_ID_RECYCLE_BIN + ':'), null, false);
+        scheduleRootsRefresh();
     }
 
     /** Lists the deleted items of every drive, after deleting for good the ones kept long enough */
@@ -975,7 +976,8 @@ public class ExternalStorageProvider extends StorageProvider {
                         || root.rootId.startsWith(ROOT_ID_PHONE)) {
                     final File file = root.rootId.startsWith(ROOT_ID_PHONE)
                             ? Environment.getRootDirectory() : root.path;
-                    row.add(Root.COLUMN_AVAILABLE_BYTES, file.getFreeSpace());
+                    // Usable space leaves out the blocks kept for the system, which apps can't fill
+                    row.add(Root.COLUMN_AVAILABLE_BYTES, file.getUsableSpace());
                     row.add(Root.COLUMN_CAPACITY_BYTES, file.getTotalSpace());
                 }
             }
@@ -1463,6 +1465,17 @@ public class ExternalStorageProvider extends StorageProvider {
         return DocumentsApplication.getSAFManager(getContext()).getDocumentFile(docId, file);
     }
 
+    private final Runnable mRootsRefresh = () -> notifyRootsChanged(getContext());
+
+    /**
+     * The roots carry each drive's free space, which a delete, copy or emptied bin changes;
+     * waits for a quiet moment so copying many files reloads the roots once
+     */
+    private void scheduleRootsRefresh() {
+        mHandler.removeCallbacks(mRootsRefresh);
+        mHandler.postDelayed(mRootsRefresh, 500);
+    }
+
     /**
      * Refreshes the lists showing a changed document: the folder it is in, and its own contents
      * when it is a folder (callers pass either). Internal storage used to rely on the inotify
@@ -1470,6 +1483,7 @@ public class ExternalStorageProvider extends StorageProvider {
      * on screen.
      */
     private void notifyDocumentsChanged(String docId){
+        scheduleRootsRefresh();
         final ContentResolver resolver = getContext().getContentResolver();
         final String parentDocId = getParentRootIdForDocId(docId);
         resolver.notifyChange(DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentDocId), null, false);
