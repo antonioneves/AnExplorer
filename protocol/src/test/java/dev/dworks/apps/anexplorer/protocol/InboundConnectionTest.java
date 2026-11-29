@@ -449,6 +449,9 @@ public class InboundConnectionTest {
         Framing.writeFrame(senderPrior.getOutputStream(), disconnection);
         OfflineFrame answer = OfflineFrame.parseFrom(Framing.readFrame(senderPrior.getInputStream()));
         assertEquals(V1Frame.FrameType.DISCONNECTION, answer.getV1().getType());
+        // Held open until the sender hangs up, so a slow link still delivers the answer
+        assertFalse("prior socket kept for the sender", upgraded.await(500, TimeUnit.MILLISECONDS));
+        senderPrior.shutdownOutput();
         assertTrue("prior socket released", upgraded.await(5, TimeUnit.SECONDS));
         assertEquals("still connected", 1, listener.closed.getCount());
         upgradedSocket.close();

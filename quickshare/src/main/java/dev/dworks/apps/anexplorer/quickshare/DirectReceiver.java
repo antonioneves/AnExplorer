@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
 import android.bluetooth.BluetoothGattCharacteristic;
 import android.bluetooth.BluetoothGattServer;
 import android.bluetooth.BluetoothGattServerCallback;
@@ -15,6 +16,9 @@ import android.bluetooth.BluetoothSocket;
 import android.bluetooth.le.AdvertiseCallback;
 import android.bluetooth.le.AdvertiseData;
 import android.bluetooth.le.AdvertiseSettings;
+import android.bluetooth.le.AdvertisingSet;
+import android.bluetooth.le.AdvertisingSetCallback;
+import android.bluetooth.le.AdvertisingSetParameters;
 import android.bluetooth.le.BluetoothLeAdvertiser;
 import android.content.BroadcastReceiver;
 import android.content.ContentValues;
@@ -24,6 +28,9 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.os.Build;
 import android.os.Environment;
 import android.os.ParcelUuid;
 import android.os.SystemClock;
@@ -41,6 +48,8 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -57,6 +66,7 @@ import dev.dworks.apps.anexplorer.protocol.BleAdvertisement;
 import dev.dworks.apps.anexplorer.protocol.BleL2capSocket;
 import dev.dworks.apps.anexplorer.protocol.EndpointInfo;
 import dev.dworks.apps.anexplorer.protocol.InboundConnection;
+import dev.dworks.apps.anexplorer.protocol.LanAdvertisement;
 
 /**
  * Receives Quick Share without Play services: advertises over Bluetooth LE the way Nearby
@@ -83,8 +93,13 @@ final class DirectReceiver extends QuickShareReceiver {
      */
     private static final long CANCEL_CLOSE_DELAY_MS = 5000;
     private static final long PROGRESS_INTERVAL_MS = 500;
+    /** Phones open a channel within seconds of linking up, even over a slow link */
+    private static final long IDLE_LINK_MS = 15_000;
+    private static final long RELEASE_TIMEOUT_MS = 5_000;
 
     private final BluetoothManager bluetoothManager;
+    /** Channels open to us, by phone, which keep its link in use */
+    private final Map<String, Integer> inUse = new ConcurrentHashMap<>();
     private final ExecutorService control = Executors.newSingleThreadExecutor();
     /** By transfer id; touched on the main thread */
     private final Map<Integer, Session> sessions = new HashMap<>();
@@ -97,7 +112,14 @@ final class DirectReceiver extends QuickShareReceiver {
     private BluetoothGattServer gatt;
     private BluetoothLeAdvertiser advertiser;
     private byte[] advertHeader;
+    /** The AdvertisingSet and its AdvertisingSetCallback, on Android 8 and later */
+    private Object advertisingSet;
+    private Object advertisingSetCallback;
     private boolean visible;
+
+    // While we are announced on the home network; touched on the main thread
+    private ServerSocket lanServer;
+    private NsdManager.RegistrationListener lanRegistration;
 
     DirectReceiver(Context context, Destination destination, Listener listener) {
         super(context, destination, listener);
@@ -110,6 +132,7 @@ final class DirectReceiver extends QuickShareReceiver {
             return;
         }
         started = true;
+        announceOnNetwork();
         context.registerReceiver(bluetoothState, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
         BluetoothAdapter adapter = adapter();
         if (adapter != null && adapter.isEnabled()) {
@@ -129,6 +152,7 @@ final class DirectReceiver extends QuickShareReceiver {
             context.unregisterReceiver(bluetoothState);
         }
         stopListening();
+        stopAnnouncing();
         for (Session session : new ArrayList<>(sessions.values())) {
             control.execute(session::close);
         }
@@ -236,6 +260,7 @@ final class DirectReceiver extends QuickShareReceiver {
                             readvertise();
                         }
                     });
+                    mainHandler.postDelayed(() -> releaseIfIdle(device), IDLE_LINK_MS);
                 }
             }
 
@@ -259,6 +284,10 @@ final class DirectReceiver extends QuickShareReceiver {
         if (gatt == null) {
             throw new IOException("Couldn't open a GATT server");
         }
+        // Links left from before we started, as when the app was stopped, are idle too
+        for (BluetoothDevice linked : bluetoothManager.getConnectedDevices(BluetoothProfile.GATT_SERVER)) {
+            mainHandler.postDelayed(() -> releaseIfIdle(linked), IDLE_LINK_MS);
+        }
         BluetoothGattService service = new BluetoothGattService(
                 UUID.fromString(BleAdvertisement.SERVICE_UUID), BluetoothGattService.SERVICE_TYPE_PRIMARY);
         service.addCharacteristic(new BluetoothGattCharacteristic(slotUuid,
@@ -266,9 +295,58 @@ final class DirectReceiver extends QuickShareReceiver {
         gatt.addService(service);
     }
 
+    /**
+     * A phone's stack can lose track of a link it has just opened: it never uses it, and never
+     * hangs it up, and neither does this one. Each such link takes one of the few the radio
+     * has, and once they're gone no phone can reach us. Joining the link as a GATT client and
+     * leaving it hands it back to the stack, which closes it when no channel is open on it.
+     */
+    @SuppressLint("MissingPermission")
+    private void releaseIfIdle(BluetoothDevice device) {
+        if (stopped || inUse.containsKey(device.getAddress())
+                || bluetoothManager.getConnectionState(device, BluetoothProfile.GATT_SERVER)
+                != BluetoothProfile.STATE_CONNECTED) {
+            return;
+        }
+        Log.i(TAG, "Closing a link no phone is using");
+        try {
+            BluetoothGatt client = device.connectGatt(context, false, new BluetoothGattCallback() {
+                @Override
+                public void onConnectionStateChange(BluetoothGatt joined, int status, int newState) {
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        joined.disconnect();
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        joined.close();
+                    }
+                }
+            }, BluetoothDevice.TRANSPORT_LE);
+            if (client != null) {
+                // Closed by now, unless the stack never answered
+                mainHandler.postDelayed(client::close, RELEASE_TIMEOUT_MS);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Couldn't close an idle link", e);
+        }
+    }
+
+    /**
+     * Turns the advert back on after a phone links up. On Android 8 and later the same
+     * advertising set is enabled again, so it keeps its address: the phone often drops its first
+     * link and connects again to the address it found, which a new advert would no longer answer.
+     */
     @SuppressLint("MissingPermission")
     private void readvertise() {
         if (advertiser == null || advertHeader == null || stopped) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (advertisingSet != null) {
+                try {
+                    ((AdvertisingSet) advertisingSet).enableAdvertising(true, 0, 0);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Couldn't advertise again", e);
+                }
+            }
             return;
         }
         try {
@@ -287,15 +365,47 @@ final class DirectReceiver extends QuickShareReceiver {
             fail(new IOException("No Bluetooth LE advertiser"));
             return;
         }
+        AdvertiseData data = new AdvertiseData.Builder()
+                .addServiceData(ParcelUuid.fromString(BleAdvertisement.SERVICE_UUID), header)
+                .build();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            AdvertisingSetCallback callback = new AdvertisingSetCallback() {
+                @Override
+                public void onAdvertisingSetStarted(AdvertisingSet set, int txPower, int status) {
+                    if (status != AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+                        stopListening();
+                        fail(new IOException("Bluetooth LE advertising failed: " + status));
+                        return;
+                    }
+                    advertisingSet = set;
+                    advertiseCallback.onStartSuccess(null);
+                }
+
+                @Override
+                public void onAdvertisingEnabled(AdvertisingSet set, boolean enable, int status) {
+                    if (enable && status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+                        Log.i(TAG, "Advertising again");
+                    }
+                }
+            };
+            advertisingSetCallback = callback;
+            advertiser.startAdvertisingSet(new AdvertisingSetParameters.Builder()
+                            .setLegacyMode(true)
+                            .setConnectable(true)
+                            .setScannable(true)
+                            .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
+                            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
+                            .build(),
+                    data, null, null, null, callback);
+            return;
+        }
         advertiser.startAdvertising(new AdvertiseSettings.Builder()
                         .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                         .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                         .setConnectable(true)
                         .setTimeout(0)
                         .build(),
-                new AdvertiseData.Builder()
-                        .addServiceData(ParcelUuid.fromString(BleAdvertisement.SERVICE_UUID), header)
-                        .build(),
+                data,
                 advertiseCallback);
     }
 
@@ -320,11 +430,19 @@ final class DirectReceiver extends QuickShareReceiver {
     private void stopListening() {
         if (advertiser != null) {
             try {
-                advertiser.stopAdvertising(advertiseCallback);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (advertisingSetCallback != null) {
+                        advertiser.stopAdvertisingSet((AdvertisingSetCallback) advertisingSetCallback);
+                    }
+                } else {
+                    advertiser.stopAdvertising(advertiseCallback);
+                }
             } catch (RuntimeException ignored) {
                 // Bluetooth is going off, which stops it anyway
             }
             advertiser = null;
+            advertisingSet = null;
+            advertisingSetCallback = null;
         }
         if (gatt != null) {
             try {
@@ -364,6 +482,8 @@ final class DirectReceiver extends QuickShareReceiver {
 
     /** Answers a phone that found us; once it asks for a data connection, runs the transfer */
     private void serve(BluetoothSocket socket, byte[] slot) {
+        String address = socket.getRemoteDevice().getAddress();
+        inUse.merge(address, 1, Integer::sum);
         try {
             TimedInputStream input = new TimedInputStream(socket.getInputStream());
             BleL2capSocket channel = BleL2capSocket.accept(input, socket.getOutputStream(), slot);
@@ -371,21 +491,116 @@ final class DirectReceiver extends QuickShareReceiver {
                 // Phones that only look fetch our name and hang up
                 return;
             }
-            Session session = new Session(socket, input);
-            CountDownLatch registered = new CountDownLatch(1);
-            mainHandler.post(() -> {
-                if (!stopped) {
-                    session.transferId = nextTransferId++;
-                    sessions.put(session.transferId, session);
-                    mainHandler.postDelayed(session.watchdog, SILENCE_TIMEOUT_MS);
-                }
-                registered.countDown();
-            });
-            registered.await(5, TimeUnit.SECONDS);
-            if (session.transferId == 0) {
+            Session session = register(socket, input);
+            if (session == null) {
                 return;
             }
-            session.run(channel);
+            session.run(channel.getInputStream(), channel.getOutputStream(), new WifiDirectLink(context, socket));
+        } catch (IOException | InterruptedException e) {
+            Log.i(TAG, "Connection ended before the transfer: " + e);
+        } finally {
+            close(socket);
+            inUse.computeIfPresent(address, (phone, open) -> open > 1 ? open - 1 : null);
+        }
+    }
+
+    /** Lists a sender's connection as a transfer; null when we are stopping */
+    private Session register(Closeable socket, TimedInputStream input) throws InterruptedException {
+        Session session = new Session(socket, input);
+        CountDownLatch registered = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            if (!stopped) {
+                session.transferId = nextTransferId++;
+                sessions.put(session.transferId, session);
+                mainHandler.postDelayed(session.watchdog, SILENCE_TIMEOUT_MS);
+            }
+            registered.countDown();
+        });
+        registered.await(5, TimeUnit.SECONDS);
+        return session.transferId == 0 ? null : session;
+    }
+
+    /**
+     * Announces us on the home network over mDNS, as Quick Share receivers do, so a phone that
+     * is on the network when the user picks us connects over TCP, without Bluetooth's slow start.
+     */
+    private void announceOnNetwork() {
+        NsdManager nsd = context.getSystemService(NsdManager.class);
+        if (nsd == null) {
+            return;
+        }
+        try {
+            lanServer = new ServerSocket(0);
+        } catch (IOException e) {
+            Log.w(TAG, "Couldn't listen on the home network", e);
+            return;
+        }
+        ServerSocket listening = lanServer;
+        new Thread(() -> lanAcceptLoop(listening), TAG + "-lan").start();
+        NsdServiceInfo service = new NsdServiceInfo();
+        service.setServiceName(LanAdvertisement.serviceName(endpointId()));
+        service.setServiceType(LanAdvertisement.SERVICE_TYPE);
+        service.setPort(listening.getLocalPort());
+        service.setAttribute(LanAdvertisement.ENDPOINT_INFO_KEY, LanAdvertisement.endpointInfoRecord(
+                EndpointInfo.serialize(QuickShare.getDeviceName(context), EndpointInfo.DeviceType.LAPTOP)));
+        lanRegistration = new NsdManager.RegistrationListener() {
+            @Override
+            public void onServiceRegistered(NsdServiceInfo info) {
+                Log.i(TAG, "Announced on the home network on port " + listening.getLocalPort());
+            }
+
+            @Override
+            public void onRegistrationFailed(NsdServiceInfo info, int errorCode) {
+                Log.w(TAG, "Couldn't announce on the home network: " + errorCode);
+            }
+
+            @Override
+            public void onServiceUnregistered(NsdServiceInfo info) {
+            }
+
+            @Override
+            public void onUnregistrationFailed(NsdServiceInfo info, int errorCode) {
+            }
+        };
+        nsd.registerService(service, NsdManager.PROTOCOL_DNS_SD, lanRegistration);
+    }
+
+    private void stopAnnouncing() {
+        if (lanRegistration != null) {
+            NsdManager nsd = context.getSystemService(NsdManager.class);
+            try {
+                nsd.unregisterService(lanRegistration);
+            } catch (IllegalArgumentException ignored) {
+            }
+            lanRegistration = null;
+        }
+        close(lanServer);
+        lanServer = null;
+    }
+
+    private void lanAcceptLoop(ServerSocket listening) {
+        while (true) {
+            Socket socket;
+            try {
+                socket = listening.accept();
+            } catch (IOException e) {
+                // Closed: we stopped
+                return;
+            }
+            new Thread(() -> serveLan(socket), TAG + "-lan-connection").start();
+        }
+    }
+
+    /** Runs a transfer from a phone that found us on the home network; it is on Wi-Fi already */
+    private void serveLan(Socket socket) {
+        Log.i(TAG, "Connection on the home network from " + socket.getInetAddress().getHostAddress());
+        try {
+            socket.setTcpNoDelay(true);
+            TimedInputStream input = new TimedInputStream(socket.getInputStream());
+            Session session = register(socket, input);
+            if (session != null) {
+                session.run(input, socket.getOutputStream(), null);
+            }
         } catch (IOException | InterruptedException e) {
             Log.i(TAG, "Connection ended before the transfer: " + e);
         } finally {
@@ -454,8 +669,8 @@ final class DirectReceiver extends QuickShareReceiver {
      * the files; the user's answers come on the control thread.
      */
     private final class Session implements InboundConnection.Listener {
-        private final BluetoothSocket socket;
-        private final TimedInputStream bluetoothInput;
+        private final Closeable socket;
+        private final TimedInputStream input;
         /** Set on the main thread before the transfer starts */
         int transferId;
         private InboundConnection connection;
@@ -474,12 +689,12 @@ final class DirectReceiver extends QuickShareReceiver {
         private volatile boolean completed;
         private volatile boolean saveFailed;
 
-        Session(BluetoothSocket socket, TimedInputStream bluetoothInput) {
+        Session(Closeable socket, TimedInputStream input) {
             this.socket = socket;
-            this.bluetoothInput = bluetoothInput;
+            this.input = input;
         }
 
-        /** Hangs up on a sender gone quiet on Bluetooth; Wi-Fi has its own read timeout */
+        /** Hangs up on a sender gone quiet; once moved to Wi-Fi, the socket has its own read timeout */
         final Runnable watchdog = new Runnable() {
             @Override
             public void run() {
@@ -487,7 +702,7 @@ final class DirectReceiver extends QuickShareReceiver {
                 if (sessions.get(transferId) != Session.this || (link != null && link.isUpgraded())) {
                     return;
                 }
-                long silent = SystemClock.elapsedRealtime() - bluetoothInput.lastReadAt;
+                long silent = SystemClock.elapsedRealtime() - input.lastReadAt;
                 if (silent >= SILENCE_TIMEOUT_MS) {
                     Log.w(TAG, "Nothing from the sender for " + silent + " ms");
                     control.execute(() -> DirectReceiver.close(socket));
@@ -497,10 +712,13 @@ final class DirectReceiver extends QuickShareReceiver {
             }
         };
 
-        void run(BleL2capSocket channel) {
-            connection = new InboundConnection(channel.getInputStream(), channel.getOutputStream(), this);
-            link = new WifiDirectLink(context, socket);
-            connection.setUpgrade(link);
+        /** @param upgrade the faster path to offer, or null when already on the home network */
+        void run(InputStream in, OutputStream out, WifiDirectLink upgrade) {
+            connection = new InboundConnection(in, out, this);
+            link = upgrade;
+            if (upgrade != null) {
+                connection.setUpgrade(upgrade);
+            }
             connection.run();
         }
 

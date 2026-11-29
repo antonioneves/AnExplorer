@@ -30,6 +30,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Inbound (responder) side of the Quick Share connection handshake and transfer.
@@ -169,6 +170,8 @@ public final class InboundConnection {
     private static final int MAX_BYTES_PAYLOAD = 1024 * 1024;
     /** A sender that turned the faster path down is offered it again this much later */
     static final long REOFFER_DELAY_MS = 2_000;
+    /** How long the sender gets to hang up the retired channel before we do */
+    static final long RETIRE_TIMEOUT_MS = 5_000;
     /** Offers in all; with the delay, about as long as the faster path waits for the sender */
     private static final int MAX_OFFERS = 10;
 
@@ -191,6 +194,7 @@ public final class InboundConnection {
     /** The new socket's input, read once the sender says the prior one is safe to close. */
     private InputStream upgradedIn;
     private boolean peerLastWrite;
+    private final AtomicBoolean retired = new AtomicBoolean();
     /** The prior socket's output, kept for the plain DISCONNECTION that ends the upgrade. */
     private OutputStream retiredOut;
     /** Frames held back while the prior socket drains; encoded in order once it has. */
@@ -518,18 +522,41 @@ public final class InboundConnection {
                                 .build().toByteArray());
                     }
                 }
+                // Closing now can drop the answer still queued on a slow link, and the sender then
+                // stalls until it gives up; it hangs up itself once the answer is in
+                Thread deadline = new Thread(() -> {
+                    try {
+                        Thread.sleep(RETIRE_TIMEOUT_MS);
+                    } catch (InterruptedException ignored) {
+                    }
+                    finishRetiring();
+                }, "QuickShareRetireDeadline");
+                deadline.setDaemon(true);
+                deadline.start();
+                while (Framing.readFrame(priorIn) != null) {
+                    // Anything else on the retired channel is of no use
+                }
             } catch (IOException ignored) {
                 // The sender's read fails instead, which also lets it go on.
             }
-            synchronized (writeLock) {
-                retiredOut = null;
-            }
-            if (upgrade != null) {
-                upgrade.onUpgraded();
-            }
+            finishRetiring();
         }, "QuickShareRetire");
         drain.setDaemon(true);
         drain.start();
+    }
+
+    /** Lets the faster link close the prior one, once */
+    private void finishRetiring() {
+        if (!retired.compareAndSet(false, true)) {
+            return;
+        }
+        synchronized (writeLock) {
+            retiredOut = null;
+        }
+        Upgrade current = upgrade;
+        if (current != null) {
+            current.onUpgraded();
+        }
     }
 
     /**
