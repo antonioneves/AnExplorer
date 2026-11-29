@@ -36,10 +36,12 @@ public final class BleAdvertisement {
     /**
      * @param endpointInfo the endpoint info phones show (name and device type)
      * @param psm the L2CAP channel phones connect to
+     * @param endpointId the 4-character id phones tell senders apart by; kept across restarts,
+     *                   or phones list the device again for each one until the old entry expires
      */
-    public BleAdvertisement(byte[] endpointInfo, int psm) {
+    public BleAdvertisement(byte[] endpointInfo, int psm, String endpointId) {
         SecureRandom random = new SecureRandom();
-        slot = buildSlot(endpointInfo, psm, random);
+        slot = buildSlot(endpointInfo, psm, endpointId);
         header = buildHeader(slot, psm, random);
     }
 
@@ -58,16 +60,25 @@ public final class BleAdvertisement {
         return Arrays.copyOf(sha256(SERVICE_ID.getBytes(StandardCharsets.UTF_8)), 3);
     }
 
-    private static byte[] buildSlot(byte[] endpointInfo, int psm, SecureRandom random) {
+    /** A new id for {@link #BleAdvertisement}, to keep */
+    public static String newEndpointId() {
+        SecureRandom random = new SecureRandom();
+        StringBuilder id = new StringBuilder(4);
+        for (int i = 0; i < 4; i++) {
+            id.append(ENDPOINT_ID_CHARS.charAt(random.nextInt(ENDPOINT_ID_CHARS.length())));
+        }
+        return id.toString();
+    }
+
+    private static byte[] buildSlot(byte[] endpointInfo, int psm, String endpointId) {
         byte[] hash = serviceIdHash();
-        // The endpoint advertisement: version 1, the strategy, a random endpoint id, the info,
+        // The endpoint advertisement: version 1, the strategy, the endpoint id, the info,
         // and a zero Bluetooth address, so the phone connects over L2CAP
         ByteArrayOutputStream endpoint = new ByteArrayOutputStream();
         endpoint.write((1 << 5) | PCP_POINT_TO_POINT);
         endpoint.write(hash, 0, hash.length);
-        for (int i = 0; i < 4; i++) {
-            endpoint.write(ENDPOINT_ID_CHARS.charAt(random.nextInt(ENDPOINT_ID_CHARS.length())));
-        }
+        byte[] id = endpointId.getBytes(StandardCharsets.US_ASCII);
+        endpoint.write(id, 0, 4);
         endpoint.write(endpointInfo.length);
         endpoint.write(endpointInfo, 0, endpointInfo.length);
         endpoint.write(new byte[6], 0, 6);
@@ -82,8 +93,7 @@ public final class BleAdvertisement {
         out.write(hash, 0, hash.length);
         writeInt(out, inner.length);
         out.write(inner, 0, inner.length);
-        byte[] token = sha256(String.valueOf(random.nextInt() & 0x7fffffff)
-                .getBytes(StandardCharsets.UTF_8));
+        byte[] token = sha256(id);
         out.write(token, 0, 2);
         out.write(0x01);
         out.write(psm >>> 8);

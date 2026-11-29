@@ -34,8 +34,6 @@ public final class BleL2capSocket {
     private final DataInputStream rawIn;
     private final OutputStream rawOut;
     private final byte[] serviceHash = BleAdvertisement.serviceIdHash();
-    /** Whether data packets carry the frame length after the hash; learned from the phone */
-    private volatile boolean innerLength = true;
     private final InputStream in = new FrameInput();
     private final OutputStream out = new FrameOutput();
 
@@ -93,40 +91,90 @@ public final class BleL2capSocket {
         return out;
     }
 
-    private final class FrameInput extends InputStream {
-        private byte[] buffer = new byte[0];
+    /**
+     * The data packets' contents after the hash, joined: the phone writes a large frame's length
+     * and body as two packets, each with the hash. Control packets need no answer.
+     */
+    private final class PacketStream extends InputStream {
+        private byte[] packet = new byte[0];
         private int position;
 
-        /** Reads packets until one carries data; false when the channel ended. */
-        private boolean fill() throws IOException {
-            while (position >= buffer.length) {
-                byte[] packet;
+        private boolean next() throws IOException {
+            while (position >= packet.length) {
                 try {
                     packet = readPacket(rawIn);
                 } catch (java.io.EOFException e) {
                     return false;
                 }
+                position = packet.length;
                 if (packet.length < 3 || (packet[0] == 0 && packet[1] == 0 && packet[2] == 0)) {
-                    // Socket control frames need no answer
                     continue;
                 }
-                int rest = packet.length - 3;
-                int declared = rest >= 4 ? readInt(packet, 3) : -1;
-                ByteArrayOutputStream frame = new ByteArrayOutputStream(rest + 4);
-                if (declared == rest - 4) {
-                    innerLength = true;
-                    frame.write(packet, 3, rest);
-                    sendAcknowledgement(declared);
-                } else {
-                    innerLength = false;
-                    frame.write(rest >>> 24);
-                    frame.write(rest >>> 16);
-                    frame.write(rest >>> 8);
-                    frame.write(rest);
-                    frame.write(packet, 3, rest);
+                if (packet[0] != serviceHash[0] || packet[1] != serviceHash[1] || packet[2] != serviceHash[2]) {
+                    throw new IOException("Unexpected BLE packet prefix " + Arrays.toString(Arrays.copyOf(packet, 3)));
                 }
-                buffer = frame.toByteArray();
+                position = 3;
+            }
+            return true;
+        }
+
+        @Override
+        public int read() throws IOException {
+            return next() ? packet[position++] & 0xff : -1;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0) {
+                return 0;
+            }
+            if (!next()) {
+                return -1;
+            }
+            int n = Math.min(len, packet.length - position);
+            System.arraycopy(packet, position, b, off, n);
+            position += n;
+            return n;
+        }
+    }
+
+    /** Hands on the length-prefixed frames, acknowledging each when its length comes in */
+    private final class FrameInput extends InputStream {
+        private final DataInputStream stream = new DataInputStream(new PacketStream());
+        private byte[] buffer = new byte[0];
+        private int position;
+        /** Bytes of the current frame's body still to come */
+        private int remaining;
+
+        /** Reads until there is data; false when the channel ended. */
+        private boolean fill() throws IOException {
+            while (position >= buffer.length) {
+                if (remaining > 0) {
+                    byte[] chunk = new byte[Math.min(remaining, 64 * 1024)];
+                    int n = stream.read(chunk);
+                    if (n < 0) {
+                        return false;
+                    }
+                    buffer = n == chunk.length ? chunk : Arrays.copyOf(chunk, n);
+                    remaining -= n;
+                    position = 0;
+                    continue;
+                }
+                int length;
+                try {
+                    length = stream.readInt();
+                } catch (java.io.EOFException e) {
+                    return false;
+                }
+                if (length < 0 || length > MAX_PACKET) {
+                    throw new IOException("Invalid BLE frame length " + length);
+                }
+                // Acknowledged on its length, before the body, with the size the phone wrote:
+                // the hash and the length too. The phone waits 2 s for any other size.
+                sendAcknowledgement(serviceHash.length + 4 + length);
+                buffer = new byte[]{(byte) (length >>> 24), (byte) (length >>> 16), (byte) (length >>> 8), (byte) length};
                 position = 0;
+                remaining = length;
             }
             return true;
         }
@@ -179,11 +227,7 @@ public final class BleL2capSocket {
                 }
                 ByteArrayOutputStream packet = new ByteArrayOutputStream(7 + length);
                 packet.write(serviceHash, 0, serviceHash.length);
-                if (innerLength) {
-                    packet.write(all, at, 4 + length);
-                } else {
-                    packet.write(all, at + 4, length);
-                }
+                packet.write(all, at, 4 + length);
                 writePacket(rawOut, packet.toByteArray());
                 at += 4 + length;
             }

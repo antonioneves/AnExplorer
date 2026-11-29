@@ -20,6 +20,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Environment;
@@ -168,6 +169,17 @@ final class DirectReceiver extends QuickShareReceiver {
         }
     };
 
+    /** The same each time, so a restart doesn't list this device twice on phones */
+    private String endpointId() {
+        SharedPreferences prefs = context.getSharedPreferences("quickshare_direct", Context.MODE_PRIVATE);
+        String id = prefs.getString("endpoint_id", null);
+        if (id == null || id.length() != 4) {
+            id = BleAdvertisement.newEndpointId();
+            prefs.edit().putString("endpoint_id", id).apply();
+        }
+        return id;
+    }
+
     /** Opens the L2CAP channel, then the GATT slot and the advert that point phones to it */
     @SuppressLint("MissingPermission")
     private void listen() {
@@ -178,7 +190,8 @@ final class DirectReceiver extends QuickShareReceiver {
         try {
             server = adapter.listenUsingInsecureL2capChannel();
             BleAdvertisement advertisement = new BleAdvertisement(EndpointInfo.serialize(
-                    QuickShare.getDeviceName(context), EndpointInfo.DeviceType.LAPTOP), server.getPsm());
+                    QuickShare.getDeviceName(context), EndpointInfo.DeviceType.LAPTOP), server.getPsm(),
+                    endpointId());
             Log.i(TAG, "Listening on PSM " + server.getPsm());
             BluetoothServerSocket listening = server;
             Thread acceptor = new Thread(() -> acceptLoop(listening, advertisement.getSlot()), TAG);

@@ -27,7 +27,7 @@ public class BleL2capSocketTest {
     @Test
     public void headerCarriesTheAdvertisementHashAndPsm() {
         byte[] info = EndpointInfo.serialize("Living Room TV", EndpointInfo.DeviceType.LAPTOP);
-        BleAdvertisement advertisement = new BleAdvertisement(info, 0x0085);
+        BleAdvertisement advertisement = new BleAdvertisement(info, 0x0085, "AB12");
         byte[] header = advertisement.getHeader();
         String text = new String(header, StandardCharsets.US_ASCII);
         // Web-safe and unpadded, or Nearby misreads the hash and the PSM
@@ -78,8 +78,8 @@ public class BleL2capSocketTest {
     public void framesPassThroughAndAreAcknowledged() throws IOException {
         ByteArrayOutputStream phone = new ByteArrayOutputStream();
         packet(phone, new byte[]{3});
-        // A socket control frame, then a data packet with its own length
-        packet(phone, new byte[]{0, 0, 0, 0x08, 0x01});
+        // An introduction, then a data packet with its own length
+        packet(phone, new byte[]{0, 0, 0, 0x08, 0x01, 0x12, 0x02, 0x0a, 0x00});
         packet(phone, new byte[]{HASH[0], HASH[1], HASH[2], 0, 0, 0, 2, 7, 8});
         ByteArrayOutputStream tv = new ByteArrayOutputStream();
 
@@ -94,8 +94,31 @@ public class BleL2capSocketTest {
         DataInputStream replies = new DataInputStream(new ByteArrayInputStream(tv.toByteArray()));
         assertArrayEquals(new byte[]{23}, BleL2capSocket.readPacket(replies));
         byte[] ack = BleL2capSocket.readPacket(replies);
-        assertArrayEquals(new byte[]{0, 0, 0, 0x08, 3, 0x22, 7, 0x0a, 3, HASH[0], HASH[1], HASH[2], 0x10, 2}, ack);
+        assertArrayEquals(new byte[]{0, 0, 0, 0x08, 3, 0x22, 7, 0x0a, 3, HASH[0], HASH[1], HASH[2], 0x10, 9}, ack);
         assertArrayEquals(new byte[]{HASH[0], HASH[1], HASH[2], 0, 0, 0, 1, 5}, BleL2capSocket.readPacket(replies));
+    }
+
+    @Test
+    public void framesSplitAcrossPacketsAreJoined() throws IOException {
+        ByteArrayOutputStream phone = new ByteArrayOutputStream();
+        packet(phone, new byte[]{3});
+        // A large frame's length and body come as two packets, each with the hash, as the
+        // phone sends them; an acknowledgement comes in between
+        packet(phone, new byte[]{HASH[0], HASH[1], HASH[2], 0, 0, 0, 5});
+        packet(phone, new byte[]{0, 0, 0, 0x08, 3, 0x22, 1, 0x10});
+        packet(phone, new byte[]{HASH[0], HASH[1], HASH[2], 1, 2, 3, 4, 5});
+        packet(phone, new byte[]{HASH[0], HASH[1], HASH[2], 0, 0, 0, 1, 9});
+        ByteArrayOutputStream tv = new ByteArrayOutputStream();
+
+        BleL2capSocket socket = BleL2capSocket.accept(new ByteArrayInputStream(phone.toByteArray()), tv, new byte[0]);
+        assertNotNull(socket);
+        assertArrayEquals(new byte[]{1, 2, 3, 4, 5}, Framing.readFrame(socket.getInputStream()));
+        assertArrayEquals(new byte[]{9}, Framing.readFrame(socket.getInputStream()));
+
+        DataInputStream replies = new DataInputStream(new ByteArrayInputStream(tv.toByteArray()));
+        assertArrayEquals(new byte[]{23}, BleL2capSocket.readPacket(replies));
+        assertEquals(12, BleL2capSocket.readPacket(replies)[13]);
+        assertEquals(8, BleL2capSocket.readPacket(replies)[13]);
     }
 
     private static void packet(ByteArrayOutputStream out, byte[] body) throws IOException {
