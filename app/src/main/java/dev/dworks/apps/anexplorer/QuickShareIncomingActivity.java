@@ -21,6 +21,7 @@ import java.util.Locale;
 import dev.dworks.apps.anexplorer.common.ActionBarActivity;
 import dev.dworks.apps.anexplorer.fragment.QuickShareFragment;
 import dev.dworks.apps.anexplorer.service.QuickShareReceiveService;
+import dev.dworks.apps.anexplorer.service.QuickSharePopup;
 
 /**
  * Asks whether to accept an incoming Quick Share transfer, over whatever is on screen: TV
@@ -46,9 +47,9 @@ public class QuickShareIncomingActivity extends ActionBarActivity {
         }
     };
 
-    /** Shows the transfer waiting for consent, if there is one. */
+    /** Shows the transfer waiting for consent, if there is one and the pop-up isn't asking. */
     public static void show(Context context) {
-        if (QuickShareReceiveService.getPendingIncoming() == null) {
+        if (QuickShareReceiveService.getPendingIncoming() == null || QuickSharePopup.isAsking()) {
             return;
         }
         context.startActivity(new Intent(context, QuickShareIncomingActivity.class)
@@ -113,7 +114,8 @@ public class QuickShareIncomingActivity extends ActionBarActivity {
         dialog = new MaterialAlertDialogBuilder(this)
                 .setTitle(String.format(Locale.US, getString(R.string.quickshare_receive_incoming), deviceName))
                 .setMessage(message(incoming))
-                .setCancelable(false)
+                // Back declines, so the phone hears at once instead of waiting until it gives up
+                .setOnCancelListener(d -> decline())
                 .setPositiveButton(R.string.quickshare_receive_accept, (d, which) -> {
                     QuickShareReceiveService.respond(context, id, true);
                     // Shows how the transfer is going; the TV has nowhere else to show it. The
@@ -125,11 +127,25 @@ public class QuickShareIncomingActivity extends ActionBarActivity {
                     }
                     finish();
                 })
-                .setNegativeButton(R.string.quickshare_receive_decline, (d, which) -> {
-                    QuickShareReceiveService.respond(context, id, false);
-                    finish();
-                })
+                .setNegativeButton(R.string.quickshare_receive_decline, (d, which) -> decline())
                 .show();
+    }
+
+    /** Leaving with Home is turning the share down too; a screensaver or the screen going off isn't */
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (dialog != null && dialog.isShowing()) {
+            decline();
+        }
+    }
+
+    private void decline() {
+        if (transferId != -1) {
+            QuickShareReceiveService.respond(getApplicationContext(), transferId, false);
+        }
+        dismiss();
+        finish();
     }
 
     /** The summary, then the PIN large enough to compare with the phone from the sofa */

@@ -10,11 +10,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 
 import android.text.format.Formatter;
 
 import androidx.core.app.NotificationCompat;
+import androidx.core.util.Consumer;
 
 import java.io.File;
 import java.util.List;
@@ -31,7 +34,8 @@ import dev.dworks.apps.anexplorer.setting.AppSettings;
 /**
  * Keeps the TV visible to Quick Share / Nearby Share senders while the user wants it, with
  * {@link QuickShareReceiver} doing the receiving. This service asks the user about each
- * transfer, through a notification and a dialog over whatever is on screen, and reports results.
+ * transfer, through a notification and a pop-up over whatever is on screen (or the app's dialog
+ * without Display over other apps), and reports results.
  */
 public class QuickShareReceiveService extends Service implements QuickShareReceiver.Listener {
 
@@ -83,6 +87,9 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     private int receivingId = -1;
     private String foregroundTitle;
     private String foregroundText;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    /** Made when first needed, as long as the app may display over others */
+    private QuickSharePopup popup;
 
     public static void start(Context context) {
         Intent intent = new Intent(context, QuickShareReceiveService.class);
@@ -256,9 +263,15 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
         bundle.putString(EXTRA_PIN, incoming.pin);
         sPendingIncoming = bundle;
         broadcast(new Intent(ACTION_QUICKSHARE_INCOMING).putExtras(bundle));
-        // Opens from the background only with Display over other apps; otherwise the app
-        // asks as soon as one of its screens is open
-        QuickShareIncomingActivity.show(this);
+        // Without Display over other apps, the app asks as soon as one of its screens is open
+        final String pin = incoming.pin;
+        final int transferId = incoming.transferId;
+        mainHandler.post(() -> {
+            QuickSharePopup shown = popup();
+            if (shown == null || !shown.ask(transferId, deviceName, fileSummary, pin)) {
+                QuickShareIncomingActivity.show(this);
+            }
+        });
     }
 
     @Override
@@ -267,6 +280,7 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
         updateForegroundNotification(getString(R.string.quickshare_receive_title),
                 getString(R.string.quickshare_receive_receiving));
         broadcast(new Intent(ACTION_QUICKSHARE_RECEIVING));
+        withPopup(shown -> shown.receiving(transferId));
     }
 
     @Override
@@ -293,6 +307,7 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
                     AppSettings.getFolderLabel(this, AppSettings.getQuickShareFolder(this)));
             showResultNotification(transferId,
                     String.format(Locale.US, getString(R.string.quickshare_receive_from), name), text);
+            withPopup(shown -> shown.result(getString(R.string.quickshare_popup_received, name), text));
             broadcast(new Intent(ACTION_QUICKSHARE_RECEIVED)
                     .putExtra(EXTRA_DEVICE_NAME, name)
                     .putExtra(EXTRA_COUNT, fileCount));
@@ -306,6 +321,7 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
         String name = deviceName(deviceName);
         showResultNotification(transferId,
                 String.format(Locale.US, getString(R.string.quickshare_receive_from), name), text);
+        withPopup(shown -> shown.result(getString(R.string.quickshare_popup_received, name), text));
         broadcast(new Intent(ACTION_QUICKSHARE_TEXT)
                 .putExtra(EXTRA_DEVICE_NAME, name)
                 .putExtra(EXTRA_TEXT, text));
@@ -318,6 +334,8 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
                 String.format(Locale.US, getString(R.string.quickshare_receive_from), name),
                 getString(R.string.quickshare_receive_failed));
         broadcast(new Intent(ACTION_QUICKSHARE_FAILED).putExtra(EXTRA_DEVICE_NAME, name));
+        withPopup(shown -> shown.result(String.format(Locale.US, getString(R.string.quickshare_receive_from), name),
+                getString(R.string.quickshare_receive_failed)));
     }
 
     @Override
@@ -325,10 +343,13 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
         showResultNotification(transferId, getString(R.string.quickshare_receive_title),
                 getString(R.string.quickshare_cancelled));
         broadcast(new Intent(ACTION_QUICKSHARE_CANCELLED));
+        withPopup(shown -> shown.result(shown.fromTitle(transferId, getString(R.string.quickshare_receive_title)),
+                getString(R.string.quickshare_cancelled)));
     }
 
     @Override
     public void onFinished(int transferId) {
+        withPopup(shown -> shown.finished(transferId));
         if (receivingId == transferId) {
             receivingId = -1;
         }
@@ -344,6 +365,24 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
             sPendingIncoming = null;
             cancelIncomingNotification(transferId);
         }
+    }
+
+    /** The pop-up, or null without Display over other apps; on the main thread */
+    private QuickSharePopup popup() {
+        if (popup == null && QuickSharePopup.canShow(this)) {
+            popup = new QuickSharePopup(this);
+        }
+        return popup;
+    }
+
+    /** Receiver callbacks come on its own threads; the pop-up lives on the main one */
+    private void withPopup(Consumer<QuickSharePopup> action) {
+        mainHandler.post(() -> {
+            QuickSharePopup shown = popup();
+            if (shown != null) {
+                action.accept(shown);
+            }
+        });
     }
 
     /** Phones hide their name unless the TV is one of their contacts */
@@ -437,6 +476,10 @@ public class QuickShareReceiveService extends Service implements QuickShareRecei
     @Override
     public void onDestroy() {
         receiver.stop();
+        mainHandler.removeCallbacksAndMessages(null);
+        if (popup != null) {
+            popup.hide();
+        }
         sPendingIncoming = null;
         sProgress = null;
         broadcast(new Intent(ACTION_QUICKSHARE_STOPPED));
