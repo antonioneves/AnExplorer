@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothGattServer;
 import android.bluetooth.BluetoothGattServerCallback;
 import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothServerSocket;
 import android.bluetooth.BluetoothSocket;
 import android.bluetooth.le.AdvertiseCallback;
@@ -95,6 +96,7 @@ final class DirectReceiver extends QuickShareReceiver {
     private BluetoothServerSocket server;
     private BluetoothGattServer gatt;
     private BluetoothLeAdvertiser advertiser;
+    private byte[] advertHeader;
     private boolean visible;
 
     DirectReceiver(Context context, Destination destination, Listener listener) {
@@ -222,6 +224,21 @@ final class DirectReceiver extends QuickShareReceiver {
                 }
             }
 
+            /**
+             * The controller ends a connectable advert when a phone links up, and this stack
+             * doesn't start it again, so other phones, and this one after a share, can't find us.
+             */
+            @Override
+            public void onConnectionStateChange(BluetoothDevice device, int status, int newState) {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    mainHandler.post(() -> {
+                        if (gatt == opened[0]) {
+                            readvertise();
+                        }
+                    });
+                }
+            }
+
             @Override
             public void onServiceAdded(int status, BluetoothGattService service) {
                 mainHandler.post(() -> {
@@ -250,7 +267,20 @@ final class DirectReceiver extends QuickShareReceiver {
     }
 
     @SuppressLint("MissingPermission")
+    private void readvertise() {
+        if (advertiser == null || advertHeader == null || stopped) {
+            return;
+        }
+        try {
+            advertiser.stopAdvertising(advertiseCallback);
+        } catch (RuntimeException ignored) {
+        }
+        advertise(advertHeader);
+    }
+
+    @SuppressLint("MissingPermission")
     private void advertise(byte[] header) {
+        advertHeader = header;
         advertiser = adapter().getBluetoothLeAdvertiser();
         if (advertiser == null) {
             stopListening();
@@ -572,7 +602,12 @@ final class DirectReceiver extends QuickShareReceiver {
                 lastProgressAt = now;
                 long bytes = receivedBytes;
                 long total = Math.max(bytes, totalBytes);
-                post(() -> listener.onProgress(transferId, bytes, total));
+                // Checked again here, as a cancel can be posted between our check and this
+                post(() -> {
+                    if (!cancelled) {
+                        listener.onProgress(transferId, bytes, total);
+                    }
+                });
             }
         }
 
