@@ -193,7 +193,17 @@ public class InboundConnectionTest {
             Framing.writeFrame(out, context.encodeMessageToPeer(frame));
         }
 
+        /** Upgrade frames that came while a sharing frame was awaited, as they may at any time */
+        private final java.util.ArrayDeque<OfflineFrame> upgradeFrames = new java.util.ArrayDeque<>();
+
         OfflineFrame readOfflineFrame() throws Exception {
+            if (!upgradeFrames.isEmpty()) {
+                return upgradeFrames.poll();
+            }
+            return readNextOfflineFrame();
+        }
+
+        private OfflineFrame readNextOfflineFrame() throws Exception {
             byte[] raw = Framing.readFrame(in);
             assertNotNull("Expected encrypted frame", raw);
             return OfflineFrame.parseFrom(context.decodeMessageFromPeer(raw));
@@ -203,7 +213,11 @@ public class InboundConnectionTest {
         Protocol.Frame readSharingFrame() throws Exception {
             Map<Long, ByteArrayOutputStream> buffers = new HashMap<>();
             while (true) {
-                OfflineFrame frame = readOfflineFrame();
+                OfflineFrame frame = readNextOfflineFrame();
+                if (frame.getV1().getType() == V1Frame.FrameType.BANDWIDTH_UPGRADE_NEGOTIATION) {
+                    upgradeFrames.add(frame);
+                    continue;
+                }
                 assertEquals("Sharing frames must be wrapped in payload transfers",
                         V1Frame.FrameType.PAYLOAD_TRANSFER, frame.getV1().getType());
                 PayloadTransferFrame transfer = frame.getV1().getPayloadTransfer();
@@ -439,6 +453,62 @@ public class InboundConnectionTest {
         assertEquals("still connected", 1, listener.closed.getCount());
         upgradedSocket.close();
         senderPrior.close();
+    }
+
+    /** A phone still off Wi-Fi turns the first offer down; it gets another once it may be back */
+    @Test
+    public void offersTheFasterPathAgainAfterTheSenderTurnsItDown() throws Exception {
+        Pipes pipes = new Pipes();
+        RecordingListener listener = new RecordingListener();
+        InboundConnection connection = new InboundConnection(
+                pipes.receiverInput, pipes.receiverToSender, listener);
+        ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+        connection.setUpgrade(new InboundConnection.Upgrade() {
+            @Override
+            public InboundConnection.UpgradePath prepare() {
+                return new InboundConnection.UpgradePath(
+                        InetAddress.getLoopbackAddress().getAddress(), server.getLocalPort());
+            }
+
+            @Override
+            public Socket accept() throws Exception {
+                return server.accept();
+            }
+
+            @Override
+            public void onUpgraded() {
+            }
+
+            @Override
+            public void close() {
+                try {
+                    server.close();
+                } catch (java.io.IOException ignored) {
+                }
+            }
+        });
+        startReceiver(connection);
+
+        SimulatedSender sender = new SimulatedSender(pipes.senderInput, pipes.senderToReceiver);
+        sender.connect();
+        sender.pairAndIntroduce(new byte[16], "hi");
+        assertTrue("introduced", listener.introduced.await(5, TimeUnit.SECONDS));
+
+        OfflineFrame offer = sender.readOfflineFrame();
+        assertEquals(BandwidthUpgradeNegotiationFrame.EventType.UPGRADE_PATH_AVAILABLE,
+                offer.getV1().getBandwidthUpgradeNegotiation().getEventType());
+        long refused = System.currentTimeMillis();
+        sender.sendUpgradeFrame(BandwidthUpgradeNegotiationFrame.EventType.UPGRADE_FAILURE);
+
+        OfflineFrame again = sender.readOfflineFrame();
+        assertEquals(BandwidthUpgradeNegotiationFrame.EventType.UPGRADE_PATH_AVAILABLE,
+                again.getV1().getBandwidthUpgradeNegotiation().getEventType());
+        assertEquals(offer.getV1().getBandwidthUpgradeNegotiation().getUpgradePathInfo(),
+                again.getV1().getBandwidthUpgradeNegotiation().getUpgradePathInfo());
+        assertTrue("after a pause", System.currentTimeMillis() - refused
+                >= InboundConnection.REOFFER_DELAY_MS - 100);
+        assertFalse("the faster path stays open", server.isClosed());
+        server.close();
     }
 
     @Test

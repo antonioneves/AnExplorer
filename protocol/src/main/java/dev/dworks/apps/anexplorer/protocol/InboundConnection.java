@@ -167,6 +167,10 @@ public final class InboundConnection {
 
     private static final int LAST_CHUNK = 0x1;
     private static final int MAX_BYTES_PAYLOAD = 1024 * 1024;
+    /** A sender that turned the faster path down is offered it again this much later */
+    static final long REOFFER_DELAY_MS = 2_000;
+    /** Offers in all; with the delay, about as long as the faster path waits for the sender */
+    private static final int MAX_OFFERS = 10;
 
     private volatile InputStream in;
     private OutputStream out;
@@ -191,6 +195,9 @@ public final class InboundConnection {
     private OutputStream retiredOut;
     /** Frames held back while the prior socket drains; encoded in order once it has. */
     private List<byte[]> heldWrites;
+    /** The faster path as last offered, and how many times it has been */
+    private volatile V1Frame.Builder offer;
+    private int offers;
 
     /** BYTES payloads being reassembled, by payload id. */
     private final Map<Long, ByteArrayOutputStream> bytesPayloads = new HashMap<>();
@@ -413,9 +420,11 @@ public final class InboundConnection {
                 info.setMedium(BandwidthUpgradeNegotiationFrame.UpgradePathInfo.Medium.WIFI_DIRECT)
                         .setWifiDirectCredentials(credentials.build());
             }
-            sendOfflineFrame(upgradeFrame(BandwidthUpgradeNegotiationFrame.newBuilder()
+            offer = upgradeFrame(BandwidthUpgradeNegotiationFrame.newBuilder()
                     .setEventType(BandwidthUpgradeNegotiationFrame.EventType.UPGRADE_PATH_AVAILABLE)
-                    .setUpgradePathInfo(info)));
+                    .setUpgradePathInfo(info));
+            offers = 1;
+            sendOfflineFrame(offer.clone());
             socket = upgrade.accept();
             InputStream newIn = socket.getInputStream();
             OutputStream newOut = socket.getOutputStream();
@@ -478,7 +487,7 @@ public final class InboundConnection {
                 break;
             case UPGRADE_FAILURE:
                 if (upgradedIn == null) {
-                    closeUpgrade();
+                    reofferOrGiveUp();
                 }
                 break;
             default:
@@ -543,6 +552,37 @@ public final class InboundConnection {
         return V1Frame.newBuilder()
                 .setType(V1Frame.FrameType.BANDWIDTH_UPGRADE_NEGOTIATION)
                 .setBandwidthUpgradeNegotiation(frame);
+    }
+
+    /**
+     * Phones turn Wi-Fi off as a share starts and are back on it seconds later, so a fast
+     * Bluetooth link can make the first offer arrive while the sender has no network. It turns the
+     * offer down then, and takes it once asked again.
+     */
+    private void reofferOrGiveUp() {
+        V1Frame.Builder again = offer;
+        if (again == null || offers >= MAX_OFFERS) {
+            closeUpgrade();
+            return;
+        }
+        offers++;
+        Thread thread = new Thread(() -> {
+            try {
+                Thread.sleep(REOFFER_DELAY_MS);
+                synchronized (this) {
+                    if (upgrade == null) {
+                        return;
+                    }
+                }
+                if (upgradedIn == null && state != State.CLOSED && state != State.CANCELLING) {
+                    sendOfflineFrame(again.clone());
+                }
+            } catch (Exception ignored) {
+                // The connection is ending; it tidies the faster path up itself
+            }
+        }, "QuickShareReoffer");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private void closeUpgrade() {
