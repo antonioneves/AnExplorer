@@ -2,6 +2,10 @@ package dev.dworks.apps.anexplorer.quickshare;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.net.wifi.p2p.WifiP2pConfig;
@@ -35,6 +39,10 @@ import dev.dworks.apps.anexplorer.protocol.InboundConnection;
  * router, which is what breaks Play services' own upgrade on many TVs. The group's IPv6
  * link-local address goes along with the IPv4 one: a phone off Wi-Fi reaches IPv4 addresses
  * over mobile data until its routes catch up, and loses seconds to a timeout.
+ * <p>
+ * On a radar (DFS) channel the radio can't host a group, and moves one started elsewhere onto
+ * the router's channel, where the phone drops off. The sender is then offered this device's
+ * address on the home network instead, which the phone rejoins seconds into a share.
  */
 @RequiresApi(29)
 final class WifiDirectLink implements InboundConnection.Upgrade {
@@ -68,7 +76,7 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
 
     @SuppressLint("MissingPermission")
     @Override
-    public InboundConnection.WifiDirectPath prepare() throws Exception {
+    public InboundConnection.UpgradePath prepare() throws Exception {
         synchronized (this) {
             if (closed) {
                 return null;
@@ -108,7 +116,7 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
         }
         if (failure != -1) {
             Log.w(TAG, "Couldn't create a group on " + frequency + " MHz: " + failure);
-            return null;
+            return homeNetworkPath();
         }
         long deadline = SystemClock.elapsedRealtime() + GROUP_TIMEOUT_MS;
         while (SystemClock.elapsedRealtime() < deadline) {
@@ -137,13 +145,39 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
                 }
                 server.setSoTimeout(ACCEPT_TIMEOUT_MS);
                 Log.i(TAG, "Group up on " + group.getFrequency() + " MHz, port " + server.getLocalPort());
-                return new InboundConnection.WifiDirectPath(ssid, passphrase, ipV4.getHostAddress(),
+                return new InboundConnection.UpgradePath(ssid, passphrase, ipV4.getHostAddress(),
                         server.getLocalPort(), group.getFrequency(),
                         ipV6 == null ? null : ipV6.getAddress());
             }
             SystemClock.sleep(200);
         }
         Log.w(TAG, "The group got no address");
+        removeGroup();
+        return homeNetworkPath();
+    }
+
+    /** This device's address on its network, for a sender on the same one; null if it has none */
+    private InboundConnection.UpgradePath homeNetworkPath() throws IOException {
+        ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
+        Network network = connectivity == null ? null : connectivity.getActiveNetwork();
+        LinkProperties link = network == null ? null : connectivity.getLinkProperties(network);
+        if (link == null) {
+            return null;
+        }
+        for (LinkAddress address : link.getLinkAddresses()) {
+            InetAddress ip = address.getAddress();
+            if (ip instanceof Inet4Address && !ip.isLoopbackAddress()) {
+                synchronized (this) {
+                    if (closed) {
+                        return null;
+                    }
+                    server = new ServerSocket(0, 1, ip);
+                }
+                server.setSoTimeout(ACCEPT_TIMEOUT_MS);
+                Log.i(TAG, "Offering " + ip.getHostAddress() + ", port " + server.getLocalPort());
+                return new InboundConnection.UpgradePath(ip.getAddress(), server.getLocalPort());
+            }
+        }
         return null;
     }
 
@@ -215,7 +249,7 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
 
     @Override
     public void onUpgraded() {
-        Log.i(TAG, "Sender moved to Wi-Fi Direct");
+        Log.i(TAG, "Sender moved off Bluetooth");
         upgraded = true;
         try {
             prior.close();

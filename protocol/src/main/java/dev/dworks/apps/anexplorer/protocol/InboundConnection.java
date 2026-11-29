@@ -30,6 +30,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 
 /**
  * Inbound (responder) side of the Quick Share connection handshake and transfer.
@@ -96,8 +97,8 @@ public final class InboundConnection {
      * then both sides drain the prior socket before writing on the new one.
      */
     public interface Upgrade {
-        /** Brings a Wi-Fi Direct group up and returns how to join it, or null to stay put. Blocks. */
-        WifiDirectPath prepare() throws Exception;
+        /** Brings a faster medium up and returns how to reach it, or null to stay put. Blocks. */
+        UpgradePath prepare() throws Exception;
 
         /** Waits for the sender's socket on the medium. Blocks. */
         Socket accept() throws Exception;
@@ -109,8 +110,12 @@ public final class InboundConnection {
         void close();
     }
 
-    /** A Wi-Fi Direct group we own, and the TCP port we listen on in it. */
-    public static final class WifiDirectPath {
+    /**
+     * Where the sender is to connect: a Wi-Fi Direct group we own, or our address on the network
+     * the sender shares with us; with the TCP port we listen on there.
+     */
+    public static final class UpgradePath {
+        /** Null for a path over the shared network */
         final String ssid;
         final String password;
         final String gateway;
@@ -119,7 +124,11 @@ public final class InboundConnection {
         /** The group's IPv6 link-local address, which the phone can reach before its IPv4 routes exist. */
         final byte[] ipV6Address;
 
-        public WifiDirectPath(String ssid, String password, String gateway, int port, int frequency,
+        /** Our address on the shared network */
+        final byte[] lanAddress;
+
+        /** A Wi-Fi Direct group */
+        public UpgradePath(String ssid, String password, String gateway, int port, int frequency,
                 byte[] ipV6Address) {
             this.ssid = ssid;
             this.password = password;
@@ -127,6 +136,18 @@ public final class InboundConnection {
             this.port = port;
             this.frequency = frequency;
             this.ipV6Address = ipV6Address;
+            this.lanAddress = null;
+        }
+
+        /** Our address on the network the sender shares with us */
+        public UpgradePath(byte[] lanAddress, int port) {
+            this.ssid = null;
+            this.password = null;
+            this.gateway = null;
+            this.port = port;
+            this.frequency = -1;
+            this.ipV6Address = null;
+            this.lanAddress = lanAddress;
         }
     }
 
@@ -155,6 +176,12 @@ public final class InboundConnection {
     private final SecureRandom random = new SecureRandom();
 
     private volatile State state = State.AWAIT_CONNECTION_REQUEST;
+    /**
+     * Released once the sender has introduced its files, or the connection ended. Until then its
+     * payloads may be split across the switch, and a sender that moves in the middle of one
+     * never finishes it.
+     */
+    private final CountDownLatch introduced = new CountDownLatch(1);
     private Ukey2Handshake handshake;
     private D2DConnectionContext connectionContext;
     /** The handshake's verification string, from which both sides show the same PIN. */
@@ -225,6 +252,7 @@ public final class InboundConnection {
             }
         }
         state = State.CLOSED;
+        introduced.countDown();
         closeUpgrade();
         reportClosed(error);
     }
@@ -357,31 +385,47 @@ public final class InboundConnection {
         }
     }
 
-    /** Offers the faster path and moves the writes over once the sender has connected to it. */
+    /**
+     * Brings the faster path up while the handshake goes on, offers it once the sender has
+     * introduced its files, and moves the writes over once the sender has connected to it.
+     */
     private void runUpgrade() {
         Socket socket = null;
         try {
-            WifiDirectPath path = upgrade.prepare();
+            UpgradePath path = upgrade.prepare();
+            if (path != null) {
+                introduced.await();
+            }
             if (path == null || state == State.CLOSED || state == State.CANCELLING) {
                 closeUpgrade();
                 return;
             }
-            BandwidthUpgradeNegotiationFrame.UpgradePathInfo.WifiDirectCredentials.Builder credentials =
-                    BandwidthUpgradeNegotiationFrame.UpgradePathInfo.WifiDirectCredentials.newBuilder()
-                            .setSsid(path.ssid)
-                            .setPassword(path.password)
-                            .setPort(path.port)
-                            .setFrequency(path.frequency)
-                            .setGateway(path.gateway);
-            if (path.ipV6Address != null) {
-                credentials.setIpV6Address(com.google.protobuf.ByteString.copyFrom(path.ipV6Address));
+            BandwidthUpgradeNegotiationFrame.UpgradePathInfo.Builder info =
+                    BandwidthUpgradeNegotiationFrame.UpgradePathInfo.newBuilder()
+                            .setSupportsClientIntroductionAck(true);
+            if (path.lanAddress != null) {
+                info.setMedium(BandwidthUpgradeNegotiationFrame.UpgradePathInfo.Medium.WIFI_LAN)
+                        .setWifiLanSocket(BandwidthUpgradeNegotiationFrame.UpgradePathInfo.WifiLanSocket
+                                .newBuilder()
+                                .setIpAddress(com.google.protobuf.ByteString.copyFrom(path.lanAddress))
+                                .setWifiPort(path.port));
+            } else {
+                BandwidthUpgradeNegotiationFrame.UpgradePathInfo.WifiDirectCredentials.Builder credentials =
+                        BandwidthUpgradeNegotiationFrame.UpgradePathInfo.WifiDirectCredentials.newBuilder()
+                                .setSsid(path.ssid)
+                                .setPassword(path.password)
+                                .setPort(path.port)
+                                .setFrequency(path.frequency)
+                                .setGateway(path.gateway);
+                if (path.ipV6Address != null) {
+                    credentials.setIpV6Address(com.google.protobuf.ByteString.copyFrom(path.ipV6Address));
+                }
+                info.setMedium(BandwidthUpgradeNegotiationFrame.UpgradePathInfo.Medium.WIFI_DIRECT)
+                        .setWifiDirectCredentials(credentials.build());
             }
             sendOfflineFrame(upgradeFrame(BandwidthUpgradeNegotiationFrame.newBuilder()
                     .setEventType(BandwidthUpgradeNegotiationFrame.EventType.UPGRADE_PATH_AVAILABLE)
-                    .setUpgradePathInfo(BandwidthUpgradeNegotiationFrame.UpgradePathInfo.newBuilder()
-                            .setMedium(BandwidthUpgradeNegotiationFrame.UpgradePathInfo.Medium.WIFI_DIRECT)
-                            .setWifiDirectCredentials(credentials.build())
-                            .setSupportsClientIntroductionAck(true))));
+                    .setUpgradePathInfo(info)));
             socket = upgrade.accept();
             InputStream newIn = socket.getInputStream();
             OutputStream newOut = socket.getOutputStream();
@@ -615,6 +659,7 @@ public final class InboundConnection {
                         pendingTexts.put(text.getPayloadId(), text);
                     }
                     state = State.AWAIT_CONSENT;
+                    introduced.countDown();
                     listener.onTransferIntroduced(introduction);
                 }
                 break;
