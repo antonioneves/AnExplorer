@@ -497,33 +497,33 @@ public final class InboundConnection {
     }
 
     /**
-     * Ends the prior socket as Nearby does: after SAFE_TO_CLOSE the sender writes a plain
-     * DISCONNECTION on it and waits to read one frame back before it resumes on the new socket,
-     * so we answer with ours. We then read the sender's own DISCONNECTION before closing, so
-     * neither side cuts the other off mid-frame.
+     * Ends the prior socket as Nearby does: after SAFE_TO_CLOSE the sender turns encryption off on
+     * it, writes a plain DISCONNECTION and waits to read one frame back before it reports the
+     * faster link and sends files. We answer only once its DISCONNECTION has arrived: an answer
+     * sent sooner reaches it while it still expects encrypted frames, is thrown away, and leaves
+     * it waiting until the socket times out.
      */
     private void retirePriorChannel() {
         InputStream priorIn = in;
         in = upgradedIn;
-        synchronized (writeLock) {
+        Thread drain = new Thread(() -> {
             try {
-                if (retiredOut != null) {
-                    Framing.writeFrame(retiredOut, OfflineFrame.newBuilder()
-                            .setVersion(OfflineFrame.Version.V1)
-                            .setV1(V1Frame.newBuilder()
-                                    .setType(V1Frame.FrameType.DISCONNECTION)
-                                    .setDisconnection(OfflineWireFormatsProto.DisconnectionFrame.newBuilder()))
-                            .build().toByteArray());
+                Framing.readFrame(priorIn);
+                synchronized (writeLock) {
+                    if (retiredOut != null) {
+                        Framing.writeFrame(retiredOut, OfflineFrame.newBuilder()
+                                .setVersion(OfflineFrame.Version.V1)
+                                .setV1(V1Frame.newBuilder()
+                                        .setType(V1Frame.FrameType.DISCONNECTION)
+                                        .setDisconnection(OfflineWireFormatsProto.DisconnectionFrame.newBuilder()))
+                                .build().toByteArray());
+                    }
                 }
             } catch (IOException ignored) {
                 // The sender's read fails instead, which also lets it go on.
             }
-            retiredOut = null;
-        }
-        Thread drain = new Thread(() -> {
-            try {
-                Framing.readFrame(priorIn);
-            } catch (IOException ignored) {
+            synchronized (writeLock) {
+                retiredOut = null;
             }
             if (upgrade != null) {
                 upgrade.onUpgraded();

@@ -9,6 +9,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.android.gms.nearby.sharing.Protocol;
 import com.google.location.nearby.connections.proto.OfflineWireFormatsProto;
+import com.google.location.nearby.connections.proto.OfflineWireFormatsProto.BandwidthUpgradeNegotiationFrame;
 import com.google.location.nearby.connections.proto.OfflineWireFormatsProto.ConnectionRequestFrame;
 import com.google.location.nearby.connections.proto.OfflineWireFormatsProto.OfflineFrame;
 import com.google.location.nearby.connections.proto.OfflineWireFormatsProto.PayloadTransferFrame;
@@ -25,6 +26,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -171,6 +175,13 @@ public class InboundConnectionTest {
                                     .setOffset(offset)
                                     .setFlags(last ? 1 : 0)
                                     .setBody(ByteString.copyFrom(body)))));
+        }
+
+        void sendUpgradeFrame(BandwidthUpgradeNegotiationFrame.EventType type) throws Exception {
+            sendOfflineFrame(V1Frame.newBuilder()
+                    .setType(V1Frame.FrameType.BANDWIDTH_UPGRADE_NEGOTIATION)
+                    .setBandwidthUpgradeNegotiation(BandwidthUpgradeNegotiationFrame.newBuilder()
+                            .setEventType(type)));
         }
 
         private void sendOfflineFrame(V1Frame.Builder v1) throws Exception {
@@ -334,6 +345,100 @@ public class InboundConnectionTest {
 
         receiver.join(5000);
         assertFalse("receiver exits after completion", receiver.isAlive());
+    }
+
+    /**
+     * The sender ends the prior socket with a plain DISCONNECTION once encryption is off on it,
+     * then reads one frame back. Ours must come after its own, or it is read while the sender
+     * still expects encrypted frames, thrown away, and the sender waits on the socket.
+     */
+    @Test
+    public void answersThePriorSocketsDisconnectionOnlyAfterTheSenders() throws Exception {
+        // Sockets, not pipes: several receiver threads write to the prior channel, and a pipe
+        // fails its reader once the last thread to write has ended
+        ServerSocket bluetooth = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+        Socket senderPrior = new Socket(InetAddress.getLoopbackAddress(), bluetooth.getLocalPort());
+        Socket receiverPrior = bluetooth.accept();
+        bluetooth.close();
+        RecordingListener listener = new RecordingListener();
+        InboundConnection connection = new InboundConnection(
+                receiverPrior.getInputStream(), receiverPrior.getOutputStream(), listener);
+        ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+        CountDownLatch upgraded = new CountDownLatch(1);
+        connection.setUpgrade(new InboundConnection.Upgrade() {
+            @Override
+            public InboundConnection.UpgradePath prepare() {
+                return new InboundConnection.UpgradePath(
+                        InetAddress.getLoopbackAddress().getAddress(), server.getLocalPort());
+            }
+
+            @Override
+            public Socket accept() throws Exception {
+                return server.accept();
+            }
+
+            @Override
+            public void onUpgraded() {
+                upgraded.countDown();
+            }
+
+            @Override
+            public void close() {
+                try {
+                    server.close();
+                } catch (java.io.IOException ignored) {
+                }
+            }
+        });
+        startReceiver(connection);
+
+        SimulatedSender sender = new SimulatedSender(senderPrior.getInputStream(), senderPrior.getOutputStream());
+        sender.connect();
+        sender.pairAndIntroduce(new byte[16], "hi");
+        assertTrue("introduced", listener.introduced.await(5, TimeUnit.SECONDS));
+
+        OfflineFrame offer = sender.readOfflineFrame();
+        assertEquals(BandwidthUpgradeNegotiationFrame.EventType.UPGRADE_PATH_AVAILABLE,
+                offer.getV1().getBandwidthUpgradeNegotiation().getEventType());
+        Socket upgradedSocket = new Socket(InetAddress.getLoopbackAddress(), server.getLocalPort());
+        Framing.writeFrame(upgradedSocket.getOutputStream(), OfflineFrame.newBuilder()
+                .setVersion(OfflineFrame.Version.V1)
+                .setV1(V1Frame.newBuilder()
+                        .setType(V1Frame.FrameType.BANDWIDTH_UPGRADE_NEGOTIATION)
+                        .setBandwidthUpgradeNegotiation(BandwidthUpgradeNegotiationFrame.newBuilder()
+                                .setEventType(BandwidthUpgradeNegotiationFrame.EventType.CLIENT_INTRODUCTION)
+                                .setClientIntroduction(BandwidthUpgradeNegotiationFrame.ClientIntroduction
+                                        .newBuilder().setEndpointId("ABCD"))))
+                .build().toByteArray());
+        OfflineFrame ack = OfflineFrame.parseFrom(Framing.readFrame(upgradedSocket.getInputStream()));
+        assertEquals(BandwidthUpgradeNegotiationFrame.EventType.CLIENT_INTRODUCTION_ACK,
+                ack.getV1().getBandwidthUpgradeNegotiation().getEventType());
+
+        sender.sendUpgradeFrame(BandwidthUpgradeNegotiationFrame.EventType.LAST_WRITE_TO_PRIOR_CHANNEL);
+        assertEquals(BandwidthUpgradeNegotiationFrame.EventType.LAST_WRITE_TO_PRIOR_CHANNEL,
+                sender.readOfflineFrame().getV1().getBandwidthUpgradeNegotiation().getEventType());
+        assertEquals(BandwidthUpgradeNegotiationFrame.EventType.SAFE_TO_CLOSE_PRIOR_CHANNEL,
+                sender.readOfflineFrame().getV1().getBandwidthUpgradeNegotiation().getEventType());
+        sender.sendUpgradeFrame(BandwidthUpgradeNegotiationFrame.EventType.SAFE_TO_CLOSE_PRIOR_CHANNEL);
+
+        // The sender hasn't turned encryption off yet: nothing may come in the meantime
+        Thread.sleep(500);
+        assertEquals("no frame before the sender's DISCONNECTION", 0, senderPrior.getInputStream().available());
+        assertEquals(1, upgraded.getCount());
+
+        byte[] disconnection = OfflineFrame.newBuilder()
+                .setVersion(OfflineFrame.Version.V1)
+                .setV1(V1Frame.newBuilder()
+                        .setType(V1Frame.FrameType.DISCONNECTION)
+                        .setDisconnection(OfflineWireFormatsProto.DisconnectionFrame.newBuilder()))
+                .build().toByteArray();
+        Framing.writeFrame(senderPrior.getOutputStream(), disconnection);
+        OfflineFrame answer = OfflineFrame.parseFrom(Framing.readFrame(senderPrior.getInputStream()));
+        assertEquals(V1Frame.FrameType.DISCONNECTION, answer.getV1().getType());
+        assertTrue("prior socket released", upgraded.await(5, TimeUnit.SECONDS));
+        assertEquals("still connected", 1, listener.closed.getCount());
+        upgradedSocket.close();
+        senderPrior.close();
     }
 
     @Test
