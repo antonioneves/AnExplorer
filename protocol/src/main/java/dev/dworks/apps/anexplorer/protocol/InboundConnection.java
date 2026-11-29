@@ -30,7 +30,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
 
 /**
  * Inbound (responder) side of the Quick Share connection handshake and transfer.
@@ -176,12 +175,6 @@ public final class InboundConnection {
     private final SecureRandom random = new SecureRandom();
 
     private volatile State state = State.AWAIT_CONNECTION_REQUEST;
-    /**
-     * Released once the sender has introduced its files, or the connection ended. Until then its
-     * payloads may be split across the switch, and a sender that moves in the middle of one
-     * never finishes it.
-     */
-    private final CountDownLatch introduced = new CountDownLatch(1);
     private Ukey2Handshake handshake;
     private D2DConnectionContext connectionContext;
     /** The handshake's verification string, from which both sides show the same PIN. */
@@ -252,7 +245,6 @@ public final class InboundConnection {
             }
         }
         state = State.CLOSED;
-        introduced.countDown();
         closeUpgrade();
         reportClosed(error);
     }
@@ -386,16 +378,14 @@ public final class InboundConnection {
     }
 
     /**
-     * Brings the faster path up while the handshake goes on, offers it once the sender has
-     * introduced its files, and moves the writes over once the sender has connected to it.
+     * Offers the faster path as soon as both sides have accepted the connection, as Nearby does,
+     * and moves the writes over once the sender has connected to it. Over Bluetooth some phones
+     * send a message only every 2 s, so the key exchange and the file details go faster there.
      */
     private void runUpgrade() {
         Socket socket = null;
         try {
             UpgradePath path = upgrade.prepare();
-            if (path != null) {
-                introduced.await();
-            }
             if (path == null || state == State.CLOSED || state == State.CANCELLING) {
                 closeUpgrade();
                 return;
@@ -659,7 +649,6 @@ public final class InboundConnection {
                         pendingTexts.put(text.getPayloadId(), text);
                     }
                     state = State.AWAIT_CONSENT;
-                    introduced.countDown();
                     listener.onTransferIntroduced(introduction);
                 }
                 break;

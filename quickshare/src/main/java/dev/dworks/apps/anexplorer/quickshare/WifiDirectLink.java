@@ -87,6 +87,11 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
             return null;
         }
         owner = true;
+        int frequency = routerFrequency();
+        if (isRadarChannel(frequency)) {
+            // Asking for a group anyway costs seconds before it fails
+            return homeNetworkPath();
+        }
         manager = context.getSystemService(WifiP2pManager.class);
         if (manager == null) {
             return null;
@@ -100,7 +105,6 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
         }
         String ssid = "DIRECT-" + randomId(2) + "-" + randomId(6);
         String passphrase = randomId(12);
-        int frequency = routerFrequency();
         WifiP2pConfig.Builder config = new WifiP2pConfig.Builder()
                 .setNetworkName(ssid)
                 .setPassphrase(passphrase)
@@ -186,6 +190,11 @@ final class WifiDirectLink implements InboundConnection.Upgrade {
         WifiManager wifi = context.getSystemService(WifiManager.class);
         WifiInfo info = wifi == null ? null : wifi.getConnectionInfo();
         return info == null ? -1 : info.getFrequency();
+    }
+
+    /** Channels 52 to 144, where the router must watch for radar and a group can't be hosted */
+    private static boolean isRadarChannel(int frequency) {
+        return frequency >= 5260 && frequency <= 5720;
     }
 
     /** @return -1 once created, or the failure reason */
