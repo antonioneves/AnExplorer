@@ -149,20 +149,46 @@ public class RecyclerViewPlus extends RecyclerViewCompat {
     /**
      * DOWN from the last row has nowhere to go inside the list, and the focus finder would
      * otherwise pick the nearest view below it, often in the sidebar. A view under the list
-     * itself, like the paste bar, is still reachable.
+     * itself, like the paste bar, is still reachable. LEFT from the first item hands focus to
+     * the sidebar; RIGHT from the last item keeps the selection where it is instead of letting
+     * the focus finder fall through to the toolbar.
      */
     @Override
     public View focusSearch(View focused, int direction) {
         final View next = super.focusSearch(focused, direction);
-        if (mTrapFocusAtEnd && direction == View.FOCUS_DOWN && isVertical() && focused != null
-                && isDescendant(focused) && (next == null || !isDescendant(next))) {
-            final View bar = findBottomBarButton();
-            return bar != null ? bar : focused;
+        if (mTrapFocusAtEnd && focused != null && isDescendant(focused) && (next == null || !isDescendant(next))) {
+            if (direction == View.FOCUS_LEFT) {
+                final View sidebar = findSidebar();
+                return sidebar != null ? sidebar : focused;
+            }
+            final boolean endsInside = (direction == View.FOCUS_DOWN && isVertical())
+                    || direction == View.FOCUS_RIGHT;
+            if (endsInside) {
+                if (direction == View.FOCUS_DOWN) {
+                    final View bar = findBottomBarButton();
+                    return bar != null ? bar : focused;
+                }
+
+                // Right at the edge of a list: keep the selection where it is, instead of
+                // letting the focus finder fall through to the toolbar
+                return focused;
+            }
         }
         return next;
     }
 
-    /** The paste or save bar under the list, which the focus finder would skip for the sidebar */
+    /** The sidebar, which the focus finder would otherwise skip past when moving out of a video grid */
+    private View findSidebar() {
+        final View sidebar = getRootView().findViewById(R.id.container_roots);
+        if (sidebar == null || sidebar.getVisibility() != View.VISIBLE) {
+            return null;
+        }
+        final ArrayList<View> focusables = new ArrayList<>();
+        sidebar.addFocusables(focusables, View.FOCUS_RIGHT);
+        return focusables.isEmpty() ? null : focusables.get(0);
+    }
+
+    /** The paste or save bar under the list, which the focus finder would skip when leaving it */
     private View findBottomBarButton() {
         final View bar = getRootView().findViewById(R.id.container_save);
         if (bar == null || bar.getVisibility() != View.VISIBLE) {
