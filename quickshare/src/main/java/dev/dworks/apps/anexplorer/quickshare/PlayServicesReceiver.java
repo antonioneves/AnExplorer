@@ -373,7 +373,7 @@ final class PlayServicesReceiver extends QuickShareReceiver {
                         for (Protocol.FileMetadata file : introduction.getFileMetadataList()) {
                             pendingFiles.add(file.getPayloadId());
                             totalBytes += Math.max(0, file.getSize());
-                            fileNames.add(file.getName());
+                            fileNames.add(QuickShare.name(file));
                         }
                         List<String> textTitles = new ArrayList<>();
                         for (Protocol.TextMetadata text : introduction.getTextMetadataList()) {
@@ -566,7 +566,7 @@ final class PlayServicesReceiver extends QuickShareReceiver {
             }
             for (Protocol.FileMetadata meta : introduction.getFileMetadataList()) {
                 long payloadId = meta.getPayloadId();
-                String name = meta.getName();
+                String name = QuickShare.name(meta);
                 if (name == null || name.isEmpty() || name.indexOf('/') >= 0) {
                     name = "payload_" + payloadId;
                 }

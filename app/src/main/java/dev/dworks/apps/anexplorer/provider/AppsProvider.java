@@ -165,8 +165,17 @@ public class AppsProvider extends DocumentsProvider {
         final MatrixCursor result = new MatrixCursor(resolveDocumentProjection(projection));
         final RowBuilder row = result.newRow();
         row.add(Document.COLUMN_DOCUMENT_ID, docId);
-        row.add(Document.COLUMN_MIME_TYPE, Document.MIME_TYPE_DIR);
+        row.add(Document.COLUMN_MIME_TYPE, Document.MIME_TYPE_APK);
         row.add(Document.COLUMN_FLAGS, Document.FLAG_SUPPORTS_THUMBNAIL);
+        try {
+            final PackageInfo info = packageManager.getPackageInfo(getPackageForDocId(docId), getAppListFlag());
+            final ApplicationInfo appInfo = info.applicationInfo;
+            if (appInfo != null) {
+                row.add(Document.COLUMN_DISPLAY_NAME, getAppLabel(appInfo));
+                row.add(Document.COLUMN_SIZE, new File(appInfo.sourceDir).length());
+            }
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
         return result;
     }
 

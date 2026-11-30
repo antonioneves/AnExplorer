@@ -23,7 +23,9 @@ import java.util.Locale;
 
 import dev.dworks.apps.anexplorer.common.ActionBarActivity;
 import dev.dworks.apps.anexplorer.fragment.QuickShareFragment;
+import dev.dworks.apps.anexplorer.misc.Utils;
 import dev.dworks.apps.anexplorer.protocol.EndpointInfo;
+import dev.dworks.apps.anexplorer.quickshare.QuickShare;
 import dev.dworks.apps.anexplorer.quickshare.QuickShareSender;
 import dev.dworks.apps.anexplorer.service.QuickShareSendService;
 
@@ -156,6 +158,9 @@ public class QuickShareSendActivity extends ActionBarActivity implements QuickSh
             } catch (Exception ignored) {
             }
             String mimeType = resolver.getType(uri);
+            if (Utils.isAPK(mimeType)) {
+                name = QuickShare.withApkExtension(name);
+            }
             files.add(new QuickShareSender.SendFile(uri, name,
                     mimeType == null ? "application/octet-stream" : mimeType, size));
         }

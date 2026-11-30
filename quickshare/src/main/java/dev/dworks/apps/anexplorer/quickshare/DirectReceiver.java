@@ -734,7 +734,7 @@ final class DirectReceiver extends QuickShareReceiver {
             List<String> textTitles = new ArrayList<>();
             long total = 0;
             for (Protocol.FileMetadata meta : introduction.getFileMetadataList()) {
-                String name = safeName(meta.getName(), meta.getPayloadId());
+                String name = safeName(QuickShare.name(meta), meta.getPayloadId());
                 files.put(meta.getPayloadId(), new ReceivedFile(name, meta.getMimeType()));
                 fileNames.add(name);
                 total += Math.max(0, meta.getSize());

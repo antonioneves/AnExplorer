@@ -15,7 +15,31 @@ public final class QuickShare {
     /** Quick Share's Nearby Connections service */
     static final String SERVICE_ID = "NearbySharing";
 
+    /** The MIME type Quick Share marks app files with */
+    private static final String APK_MIME = "application/vnd.android.package-archive";
+
     private QuickShare() {
+    }
+
+    /**
+     * Apps are announced by their label, without the ".apk" suffix, so add it before showing
+     * or saving the file.
+     */
+    public static String withApkExtension(String name) {
+        if (name != null && !name.toLowerCase(Locale.US).endsWith(".apk")) {
+            return name + ".apk";
+        }
+        return name;
+    }
+
+    /** The name to show or save for one file in an introduction frame */
+    public static String name(Protocol.FileMetadata file) {
+        final String name = file.getName();
+        if (file.getType() == Protocol.FileMetadata.Type.ANDROID_APP
+                || APK_MIME.equals(file.getMimeType())) {
+            return withApkExtension(name);
+        }
+        return name;
     }
 
     /**
