@@ -141,9 +141,23 @@ public class AppsProvider extends DocumentsProvider {
         if (!FileUtils.copyDocument(fileFrom, fileTo, fileName)) {
             throw new IllegalStateException("Failed to copy " + fileFrom);
         }
+        copySplitApks(appInfo, fileTo);
         FileUtils.updateMediaStore(getContext(), FileUtils.makeFilePath(fileTo.getPath(),
                 fileName + "." + FileUtils.getExtFromFilename(fileFrom.getPath())));
         return sourceDocumentId;
+    }
+
+    private static void copySplitApks(ApplicationInfo appInfo, File fileTo) {
+        final String[] splitSourceDirs = appInfo.splitSourceDirs;
+        if (splitSourceDirs == null) {
+            return;
+        }
+        for (String splitSourceDir : splitSourceDirs) {
+            final File splitFrom = new File(splitSourceDir);
+            if (!splitFrom.isFile() || !FileUtils.copyDocument(splitFrom, fileTo, null)) {
+                throw new IllegalStateException("Failed to copy split APK " + splitFrom);
+            }
+        }
     }
 
     @Override
